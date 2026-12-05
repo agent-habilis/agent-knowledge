@@ -13,6 +13,9 @@ pub struct PeerIndex {
     pub files: BTreeMap<String, FileInfo>,
     /// The highest sequence of that peer we have applied. On reconnect we ask for what follows.
     pub max_sequence: u64,
+    /// The epoch of that peer's index our cursor refers to. A new epoch means the peer lost its
+    /// index (a reset, a reinstall): its sequences restarted, so the cursor is void.
+    pub epoch: u64,
 }
 
 /// This device's index. Serializable as a whole, so a host can persist it and restore it after a
@@ -20,6 +23,9 @@ pub struct PeerIndex {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Index {
     device: DeviceId,
+    /// Identifies this incarnation of the index. The host picks a random one when it creates a
+    /// fresh index and keeps it for as long as the index persists.
+    epoch: u64,
     local: BTreeMap<String, FileInfo>,
     /// The last sequence handed out to a local entry.
     sequence: u64,
@@ -27,13 +33,18 @@ pub struct Index {
 }
 
 impl Index {
-    pub fn new(device: DeviceId) -> Self {
+    pub fn new(device: DeviceId, epoch: u64) -> Self {
         Self {
             device,
+            epoch,
             local: BTreeMap::new(),
             sequence: 0,
             peers: BTreeMap::new(),
         }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn device(&self) -> &DeviceId {
@@ -108,6 +119,34 @@ impl Index {
         self.peers.get(device)
     }
 
+    /// Forget what a peer announced: its index restarted under `epoch`, or it is about to send
+    /// its whole index again.
+    pub fn reset_peer(&mut self, device: &DeviceId, epoch: u64) {
+        self.peers.insert(
+            device.clone(),
+            PeerIndex {
+                epoch,
+                ..PeerIndex::default()
+            },
+        );
+    }
+
+    /// Every peer and what it announced.
+    pub fn peers(&self) -> impl Iterator<Item = (&DeviceId, &PeerIndex)> {
+        self.peers.iter()
+    }
+
+    /// A local, present file that holds a chunk with this address, and the chunk's position:
+    /// where to read it to serve a peer, or to reuse it instead of fetching it.
+    pub fn find_chunk(&self, hash: &crate::file::Digest) -> Option<(&FileInfo, usize)> {
+        self.local.values().filter(|info| !info.deleted).find_map(|info| {
+            info.chunks
+                .iter()
+                .position(|chunk| chunk == hash)
+                .map(|position| (info, position))
+        })
+    }
+
     /// Store what a peer announced and move its cursor forward.
     pub fn record_peer(&mut self, device: &DeviceId, files: &[FileInfo]) {
         let peer = self.peers.entry(device.clone()).or_default();
@@ -145,7 +184,7 @@ mod tests {
     #[test]
     fn local_changes_bump_version_and_sequence() {
         let a = dev("a");
-        let mut index = Index::new(a.clone());
+        let mut index = Index::new(a.clone(), 1);
         let first = index.record_local(file("x", b"1", &a)).unwrap().clone();
         assert_eq!(first.version.get(&a), 1);
         assert_eq!(first.sequence, 1);
@@ -159,7 +198,7 @@ mod tests {
     #[test]
     fn an_unchanged_rescan_makes_no_new_version() {
         let a = dev("a");
-        let mut index = Index::new(a.clone());
+        let mut index = Index::new(a.clone(), 1);
         index.record_local(file("x", b"1", &a));
         let mut touched = file("x", b"1", &a);
         touched.mtime_ns = 42;
@@ -170,7 +209,7 @@ mod tests {
     #[test]
     fn a_delete_is_a_tombstone_with_a_newer_version() {
         let a = dev("a");
-        let mut index = Index::new(a.clone());
+        let mut index = Index::new(a.clone(), 1);
         index.record_local(file("x", b"1", &a));
         let mut gone = file("x", b"", &a);
         gone.deleted = true;
@@ -189,7 +228,7 @@ mod tests {
     #[test]
     fn since_returns_the_delta_in_order() {
         let a = dev("a");
-        let mut index = Index::new(a.clone());
+        let mut index = Index::new(a.clone(), 1);
         for name in ["a", "b", "c"] {
             index.record_local(file(name, name.as_bytes(), &a));
         }
@@ -202,7 +241,7 @@ mod tests {
     #[test]
     fn adopt_keeps_the_remote_version_and_resequences() {
         let (a, b) = (dev("a"), dev("b"));
-        let mut index = Index::new(a);
+        let mut index = Index::new(a, 1);
         let mut remote = file("x", b"from b", &b);
         remote.version = remote.version.bumped(&b);
         remote.sequence = 77;
@@ -214,7 +253,7 @@ mod tests {
     #[test]
     fn resolve_supersedes_both_sides() {
         let (a, b) = (dev("a"), dev("b"));
-        let mut index = Index::new(a.clone());
+        let mut index = Index::new(a.clone(), 1);
         let base = crate::model::VersionVector::new().bumped(&a);
         let mut ours = file("x", b"ours", &a);
         ours.version = base.bumped(&a);
@@ -229,7 +268,7 @@ mod tests {
     #[test]
     fn peers_track_cursor_and_holders() {
         let (a, b, c) = (dev("a"), dev("b"), dev("c"));
-        let mut index = Index::new(a);
+        let mut index = Index::new(a, 1);
         let mut on_b = file("x", b"data", &b);
         on_b.sequence = 5;
         let mut on_c = on_b.clone();
@@ -243,9 +282,30 @@ mod tests {
     }
 
     #[test]
+    fn reset_peer_voids_the_cursor_and_find_chunk_skips_tombstones() {
+        let (a, b) = (dev("a"), dev("b"));
+        let mut index = Index::new(a.clone(), 1);
+        let mut on_b = file("x", b"data", &b);
+        on_b.sequence = 5;
+        index.record_peer(&b, std::slice::from_ref(&on_b));
+        index.reset_peer(&b, 2);
+        let peer = index.peer(&b).unwrap();
+        assert_eq!((peer.max_sequence, peer.epoch, peer.files.len()), (0, 2, 0));
+
+        let bytes = vec![5u8; 100 * 1024];
+        let info = index.record_local(file("big", &bytes, &a)).unwrap().clone();
+        let (found, position) = index.find_chunk(&info.chunks[1]).unwrap();
+        assert_eq!((found.name.as_str(), position), ("big", 1));
+        let mut gone = file("big", b"", &a);
+        gone.deleted = true;
+        index.record_local(gone);
+        assert!(index.find_chunk(&info.chunks[1]).is_none());
+    }
+
+    #[test]
     fn index_roundtrips_through_postcard() {
         let a = dev("a");
-        let mut index = Index::new(a.clone());
+        let mut index = Index::new(a.clone(), 1);
         index.record_local(file("x", &vec![3u8; 70_000], &a));
         let bytes = postcard::to_allocvec(&index).unwrap();
         let back: Index = postcard::from_bytes(&bytes).unwrap();

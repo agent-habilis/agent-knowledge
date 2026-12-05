@@ -23,13 +23,17 @@ pub const INDEX_BATCH_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
-    /// First message each way. `resume_after` is the highest sequence of the receiver's log the
-    /// sender has already applied: the receiver sends only what follows.
+    /// First message each way. `epoch` is the sender's index epoch. `resume_after` is the highest
+    /// sequence of the receiver's log the sender has applied, under the receiver's epoch
+    /// `resume_epoch`: if that is still the receiver's epoch, it sends only what follows,
+    /// otherwise its whole index.
     Hello {
         protocol: u32,
         device: DeviceId,
         folder: String,
+        epoch: u64,
         resume_after: u64,
+        resume_epoch: u64,
     },
     /// Index entries. `full` is true for the first batches after a `Hello` with `resume_after`
     /// 0; `last` marks the final batch of one exchange.
@@ -175,7 +179,9 @@ mod tests {
                 protocol: PROTOCOL_VERSION,
                 device: a.clone(),
                 folder: "f".into(),
+                epoch: 3,
                 resume_after: 7,
+                resume_epoch: 4,
             },
             Message::Index {
                 files: vec![file("x", b"hello", &a)],
