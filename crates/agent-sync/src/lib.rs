@@ -5,12 +5,14 @@
 //! That keeps it deterministic, testable without I/O, and buildable for `wasm32`.
 
 pub mod conflict;
+pub mod engine;
 pub mod file;
 pub mod ignore;
 pub mod index;
 pub mod model;
 pub mod protocol;
 
+pub use engine::{Action, ChunkRead, Engine, Event, Expect, Observed, Outcome, ReadPurpose};
 pub use file::{Digest, FileInfo, FileKind};
 pub use index::Index;
 pub use model::{Causality, DeviceId, VersionVector};
