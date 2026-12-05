@@ -7,7 +7,9 @@
 pub mod conflict;
 pub mod file;
 pub mod ignore;
+pub mod index;
 pub mod model;
 
 pub use file::{Digest, FileInfo, FileKind};
+pub use index::Index;
 pub use model::{Causality, DeviceId, VersionVector};
