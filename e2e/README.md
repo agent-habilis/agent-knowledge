@@ -58,9 +58,10 @@ When a scenario fails, the runner:
 
 ## Scenarios
 
-`bun run.ts list` prints them. The ones tagged `baseline` pass on today's engine. The others
-are the acceptance tests for the new sync engine (version vectors, tombstones, delta index,
-chunk reuse, conflict copies, ignore rules), so they fail until it lands.
+`bun run.ts list` prints them. Every scenario passes, and CI runs `bun run.ts all`. The ones
+tagged `baseline` also passed on the engine before `agent-sync`; `bun run.ts baseline` runs only
+those. The protocol-level checks (delta index, chunk reuse, conflict winner) read the events in
+`events.jsonl`, whose names are listed in `docs/sync-protocol.md` and `src/sync.rs` (`report`).
 
 ## Write a scenario
 
