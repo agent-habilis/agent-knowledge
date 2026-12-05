@@ -1,3 +1,5 @@
+mod password_flag;
+
 use std::path::{Path, PathBuf};
 
 use agent_knowledge::memory::{self, Claim, Kind, Memory};
@@ -6,6 +8,7 @@ use agent_knowledge::status::{self, Status};
 use agent_knowledge::sync::{self, Options, Presence, Ready};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
+use password_flag::{PasswordFlag, password_flag_parser, resolve_password};
 
 /// Share a folder with live two-way sync over habilis-network.
 #[derive(Parser)]
@@ -23,6 +26,10 @@ enum Command {
         /// This peer's nickname in the mesh. Default: a random one.
         #[arg(long)]
         nickname: Option<String>,
+        /// Protect the share with a password. A peer must have it to mount the share and to get its files. Give it
+        /// inline: --password=<pw>.
+        #[arg(long, num_args(0..=1), require_equals = true, default_missing_value = password_flag::BARE, value_parser = password_flag_parser())]
+        password: Option<PasswordFlag>,
     },
     /// Sync <target> with the folder that `share` printed <hash> for, until Ctrl-C.
     Mount {
@@ -31,6 +38,10 @@ enum Command {
         /// This peer's nickname in the mesh. Default: a random one.
         #[arg(long)]
         nickname: Option<String>,
+        /// The password of a protected share. It is necessary if `share` got --password. Give it inline:
+        /// --password=<pw>.
+        #[arg(long, num_args(0..=1), require_equals = true, default_missing_value = password_flag::BARE, value_parser = password_flag_parser())]
+        password: Option<PasswordFlag>,
     },
     /// Copy the knowledge-share and knowledge-mount skills into each agent's skills folder.
     Plug {
@@ -118,17 +129,20 @@ async fn main() -> anyhow::Result<()> {
         let _ = tokio::signal::ctrl_c().await;
     };
     match Cli::parse().command {
-        Command::Share { folder, nickname } => {
+        Command::Share { folder, nickname, password } => {
+            let password = resolve_password(password)?;
             let claim = claim(Kind::Share, &folder)?;
             let on_ready = |ready: &Ready| {
                 println!("{}", ready.mesh);
                 print_nickname(&ready.nick);
             };
             let status_file = Some(claim.status_path().to_path_buf());
-            let options = Options { root: folder, mesh: None, nickname, status_file };
+            let options = Options { root: folder, mesh: None, nickname, status_file, password };
             sync::run(options, on_ready, print_presence, shutdown).await
         }
-        Command::Mount { hash, target, nickname } => {
+        Command::Mount { hash, target, nickname, password } => {
+            let password = resolve_password(password)?;
+            sync::check_password(&hash, password.as_ref())?;
             let claim = claim(Kind::Mount, &target)?;
             std::fs::create_dir_all(&target)?;
             let on_ready = |ready: &Ready| {
@@ -136,7 +150,7 @@ async fn main() -> anyhow::Result<()> {
                 print_nickname(&ready.nick);
             };
             let status_file = Some(claim.status_path().to_path_buf());
-            let options = Options { root: target.clone(), mesh: Some(hash), nickname, status_file };
+            let options = Options { root: target.clone(), mesh: Some(hash), nickname, status_file, password };
             sync::run(options, on_ready, print_presence, shutdown).await
         }
         Command::Plug { agents } => run_plug(agents),
@@ -147,6 +161,37 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mount_password(args: &[&str]) -> Option<PasswordFlag> {
+        let argv = ["agent-knowledge", "mount", "HASH", "/target"].iter().chain(args);
+        match Cli::try_parse_from(argv).unwrap().command {
+            Command::Mount { password, .. } => password,
+            _ => unreachable!("the argv names mount"),
+        }
+    }
+
+    #[test]
+    fn the_password_flag_has_three_forms() {
+        assert_eq!(mount_password(&[]), None);
+        assert_eq!(mount_password(&["--password"]), Some(PasswordFlag::Bare));
+        assert_eq!(mount_password(&["--password="]), Some(PasswordFlag::Inline(String::new())));
+        assert_eq!(mount_password(&["--password=hunter2"]), Some(PasswordFlag::Inline("hunter2".to_owned())));
+    }
+
+    #[test]
+    fn a_password_after_a_space_is_not_the_value() {
+        let argv = ["agent-knowledge", "mount", "HASH", "/target", "--password", "hunter2"];
+        assert!(Cli::try_parse_from(argv).is_err());
+    }
+
+    #[test]
+    fn share_takes_the_password_flag() {
+        let argv = ["agent-knowledge", "share", "/folder", "--password=hunter2"];
+        let Command::Share { password, .. } = Cli::try_parse_from(argv).unwrap().command else {
+            unreachable!("the argv names share")
+        };
+        assert_eq!(password, Some(PasswordFlag::Inline("hunter2".to_owned())));
+    }
 
     #[test]
     fn notices_start_with_the_project_emoji() {

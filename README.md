@@ -98,17 +98,19 @@ one or more times. Restart the harness to load the skills.
 
 ### `/knowledge-share`
 
-`/knowledge-share <folder> [--nickname <nick>]` runs `share` in the
-background and reports the hash. The folder becomes the memory bank of the
-session. Hand the hash to another agent to mount it.
+`/knowledge-share <folder> [--nickname <nick>] [--password=<pw>]` runs
+`share` in the background and reports the hash. The folder becomes the memory
+bank of the session. Hand the hash to another agent to mount it. If you set a
+password, hand it over on a different channel. See [Password](#password).
 
 <br>
 
 ### `/knowledge-mount`
 
-`/knowledge-mount <hash> <target> [--nickname <nick>]` runs `mount` in the
-background. It keeps `<target>` in sync with the shared folder. The target
-becomes the memory bank of the session.
+`/knowledge-mount <hash> <target> [--nickname <nick>] [--password=<pw>]` runs
+`mount` in the background. It keeps `<target>` in sync with the shared folder.
+The target becomes the memory bank of the session. A protected share requires
+its password.
 
 <br>
 
@@ -175,6 +177,42 @@ other peer that joins or leaves:
 ```
 
 `share` prints the hash first, on its own line, before these lines.
+
+<br>
+
+## Password
+
+Without a password, a peer that has the hash can mount the folder, read it,
+and change it. `share --password=<pw>` adds a password to the share. A peer
+must give the same password to `mount`.
+
+> [!CAUTION]
+> The shell history and `ps` show a password that you give on the command
+> line. Send the password to a peer on a different channel than the hash.
+
+```sh
+agent-knowledge share ./notes --password=<pw>
+agent-knowledge mount <hash> ./notes --password=<pw>
+```
+
+1 password protects 3 things:
+
+- The mesh. The hash holds a salted Argon2id verifier of the password, not
+  the password. `mount` checks the password against the verifier on your
+  machine, before it connects. A wrong password fails at once.
+- The shared document. The mesh derives its topic and the keys of its
+  channels from the password. A peer without the password cannot read the
+  index of the files.
+- The files. Each file ticket requires the password. A peer that gets a
+  ticket but not the password cannot download the file.
+
+These rules apply:
+
+- Give the password inline: `--password=<pw>`. A bare `--password` is an
+  error, because there is no prompt. An empty password is an error.
+- If the hash holds a verifier, `mount` requires the password.
+- If the hash holds no verifier, `mount --password=<pw>` is an error.
+- A hash without a password stays valid. It mounts without the flag.
 
 <br>
 

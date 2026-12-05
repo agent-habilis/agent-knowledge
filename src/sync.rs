@@ -23,7 +23,7 @@ use habilis_network::membership::{self, Inspect, JoinOptions, Membership, Messag
 use habilis_network::net::build_peer_endpoint;
 use habilis_network::net::direct::PayloadPath;
 use habilis_network::ops::blob::{BlobError, BlobServer, BlobTicket, ContentId, fetch_hedged};
-use habilis_network::protocol::{Lookup, LookupOpts, Transport};
+use habilis_network::protocol::{LockedMesh, Lookup, LookupOpts, Password, Transport, UnlockError};
 use serde_json::{Value, json};
 use tokio::io::AsyncWrite;
 use tokio::sync::{Semaphore, mpsc};
@@ -47,6 +47,8 @@ pub struct Options {
     pub nickname: Option<String>,
     /// Where to keep this memory's [`Status`] for `agent-knowledge status`, or `None` for nowhere.
     pub status_file: Option<PathBuf>,
+    /// The password of the mesh, or `None` for an open mesh. It opens the mesh and every blob of it.
+    pub password: Option<Password>,
 }
 
 /// The mesh is up.
@@ -65,6 +67,21 @@ pub enum Presence {
     Left(String),
 }
 
+/// Check `password` against the verifier that `hash` carries. The check runs on this machine, before any network
+/// traffic, so `mount` can fail before it claims the session or makes the target folder.
+///
+/// # Errors
+/// The hash does not decode, the share needs a password and `password` is `None`, the password is wrong, or the share
+/// is open and `password` is `Some`.
+pub fn check_password(hash: &str, password: Option<&Password>) -> Result<()> {
+    let locked: LockedMesh = hash.parse().map_err(|error| anyhow!("{error}"))?;
+    match locked.unlock(password) {
+        Ok(_) => Ok(()),
+        Err(UnlockError::PasswordRequired) => bail!("this share is password-protected — pass --password=<pw>"),
+        Err(error) => Err(anyhow!("{error}")),
+    }
+}
+
 /// Sync `options.root` until `shutdown` resolves. With `options.mesh` `None`, create a new mesh;
 /// else join it. `on_ready` gets the mesh id and this peer's nickname; `on_presence` gets each
 /// other peer that joins or leaves.
@@ -74,13 +91,14 @@ pub async fn run(
     mut on_presence: impl FnMut(Presence),
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
-    let Options { root, mesh, nickname, status_file } = options;
+    let Options { root, mesh, nickname, status_file, password } = options;
     let root = std::fs::canonicalize(&root).with_context(|| format!("no folder at {}", root.display()))?;
     let (sink, mut events) = membership::json_sink();
     let options = JoinOptions::default()
         .mesh(mesh)
         .nick(nickname)
         .name(Some(MESH_NAME.to_owned()))
+        .password(password.clone())
         .lookup([Lookup::Mdns, Lookup::Dht, Lookup::Relay])
         // The engine default plus `Relay`. Without it, 2 peers whose hole punch fails find each
         // other through the relay but never link, because the relay is kept for lookup alone.
@@ -90,7 +108,7 @@ pub async fn run(
     on_ready(&ready);
 
     let spool = spool_dir();
-    let blobs = BlobServer::start(blob_lookups(), spool.clone(), None, PayloadPath::RelayAllowed)
+    let blobs = BlobServer::start(blob_lookups(), spool.clone(), password.clone(), PayloadPath::RelayAllowed)
         .await
         .map_err(|error| anyhow!("{error}"))?;
     let (_watcher, mut ticks) = watch(&root)?;
@@ -124,6 +142,7 @@ pub async fn run(
         known,
         downloads: Downloads::new(root, done),
         consumer: Arc::new(Consumer::new()),
+        password,
         status,
         status_file,
         mesh,
@@ -200,6 +219,8 @@ struct Folder {
     known: HashMap<String, String>,
     downloads: Downloads,
     consumer: Arc<Consumer<Endpoint>>,
+    /// The mesh password, which every blob fetch presents.
+    password: Option<Password>,
     /// What `agent-knowledge status` shows, kept up to date as the folder syncs.
     status: Status,
     status_file: Option<PathBuf>,
@@ -785,10 +806,11 @@ impl Folder {
         }
         for (author, ticket, sha) in starts {
             self.index_pending.insert((author.clone(), sha.clone()));
-            let (consumer, tx) = (self.consumer.clone(), self.index_tx.clone());
+            let (consumer, password, tx) = (self.consumer.clone(), self.password.clone(), self.index_tx.clone());
             let (fetch_author, fetch_sha) = (author.clone(), sha.clone());
             let task = tokio::spawn(async move {
-                let result = fetch_index(consumer, &ticket, &fetch_sha).await.map_err(|error| format!("{error:#}"));
+                let result =
+                    fetch_index(consumer, &ticket, &fetch_sha, password).await.map_err(|error| format!("{error:#}"));
                 let _ = tx.send(IndexDone { author: fetch_author, sha: fetch_sha, result });
             });
             self.index_tasks.insert(author, (sha, task.abort_handle()));
@@ -885,9 +907,10 @@ impl Folder {
                 Some((path.clone(), sha.to_owned(), ticket.to_owned()))
             })
             .collect();
-        let consumer = self.consumer.clone();
-        self.downloads
-            .reconcile(&entries, &self.known, move |ticket, progress| fetch_blob(consumer.clone(), ticket, progress));
+        let (consumer, password) = (self.consumer.clone(), self.password.clone());
+        self.downloads.reconcile(&entries, &self.known, move |ticket, progress| {
+            fetch_blob(consumer.clone(), ticket, progress, password.clone())
+        });
         self.downloads.prune(&named);
         for path in self.downloads.remove_dropped(&named, &mut self.known, |local| std::fs::remove_file(local)) {
             self.status.record("↓", &path, true);
@@ -966,7 +989,7 @@ where
         };
         match outcome {
             Ok(bytes) => break bytes,
-            Err(error) if error.is::<BadTicket>() => return Err(Failure::Permanent(error)),
+            Err(error) if no_retry_fixes(&error) => return Err(Failure::Permanent(error)),
             Err(error) => {
                 let wait = backoff(attempt);
                 tracing::debug!(path = %local.display(), attempt = attempt.saturating_add(1), wait = ?wait, error = %error_text(&error), "retrying a blob fetch");
@@ -1172,17 +1195,18 @@ async fn fetch_index(
     consumer: Arc<Consumer<Endpoint>>,
     ticket: &str,
     sha: &str,
+    password: Option<Password>,
 ) -> Result<serde_json::Map<String, Value>> {
     let mut attempt = 0;
     loop {
         let fetched = tokio::time::timeout(
             ATTEMPT_DEADLINE,
-            fetch_blob(consumer.clone(), ticket.to_owned(), Progress::default()),
+            fetch_blob(consumer.clone(), ticket.to_owned(), Progress::default(), password.clone()),
         )
         .await;
         match fetched {
             Ok(Ok(bytes)) => return check_index(&bytes, sha),
-            Ok(Err(error)) if error.is::<BadTicket>() => return Err(error),
+            Ok(Err(error)) if no_retry_fixes(&error) => return Err(error),
             _ if attempt >= INDEX_ATTEMPTS => bail!("index fetch gave up after {attempt} retries"),
             _ => {}
         }
@@ -1212,6 +1236,13 @@ fn backoff(attempt: u32) -> Duration {
     let half_ms = u64::try_from((base / 2).as_millis()).unwrap_or(u64::MAX);
     let nanos = u64::from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos());
     base + Duration::from_millis(nanos % (half_ms + 1))
+}
+
+/// Whether a retry of this fetch error can only fail again: a ticket that does not decode, or a password that the
+/// ticket does not take.
+fn no_retry_fixes(error: &anyhow::Error) -> bool {
+    error.is::<BadTicket>()
+        || matches!(error.downcast_ref::<BlobError>(), Some(BlobError::PasswordRequired | BlobError::PasswordNotNeeded))
 }
 
 /// A ticket that does not decode. No retry can fix it.
@@ -1428,7 +1459,12 @@ async fn close_when_idle<E: Closable>(endpoint: E, leases: Arc<AtomicUsize>) {
     endpoint.close_now().await;
 }
 
-async fn fetch_blob(consumer: Arc<Consumer<Endpoint>>, ticket: String, progress: Progress) -> Result<Vec<u8>> {
+async fn fetch_blob(
+    consumer: Arc<Consumer<Endpoint>>,
+    ticket: String,
+    progress: Progress,
+    password: Option<Password>,
+) -> Result<Vec<u8>> {
     let ticket = BlobTicket::decode(&ticket).map_err(|error| anyhow::Error::new(BadTicket(error.to_string())))?;
     let lease =
         consumer.get(|| async { build_peer_endpoint(&blob_lookups()).await.map_err(anyhow::Error::new) }).await?;
@@ -1438,7 +1474,7 @@ async fn fetch_blob(consumer: Arc<Consumer<Endpoint>>, ticket: String, progress:
         let lookups = lookups.clone();
         detach_build(async move { build_peer_endpoint(&lookups).await })
     };
-    match fetch_hedged(&lease.endpoint, build, &ticket, &mut bytes, None).await {
+    match fetch_hedged(&lease.endpoint, build, &ticket, &mut bytes, password).await {
         Ok(()) => Ok(bytes.bytes),
         // Checked before the error becomes a string, so the stall reaches the consumer, which retires its endpoint.
         Err(BlobError::HandshakeStalled) => {
@@ -1850,8 +1886,88 @@ mod tests {
                 &sha,
                 "not a ticket",
                 &gate_wanting("start.md", &sha),
-                move |ticket, progress| fetch_blob(consumer.clone(), ticket, progress),
+                move |ticket, progress| fetch_blob(consumer.clone(), ticket, progress, None),
             ),
+        )
+        .await;
+
+        assert!(matches!(outcome, Ok(Err(Failure::Permanent(_)))), "{outcome:?}");
+    }
+
+    /// The hash of a share that `password` protects, or of an open share for `None`.
+    fn share_hash(password: Option<&str>) -> String {
+        use habilis_network::protocol::{Mesh, MeshConfig, MeshName, Seed};
+        let name = MeshName::try_new(MESH_NAME).unwrap();
+        let lookups = blob_lookups();
+        let config = MeshConfig::new(lookups.clone(), None, None, MeshConfig::default_transport(&lookups));
+        let mut mesh = Mesh::try_new(Seed::new([7; 32]), name, config).unwrap();
+        if let Some(password) = password {
+            mesh.set_password(Password::new(password.to_owned()));
+        }
+        mesh.to_string()
+    }
+
+    fn password(text: &str) -> Password {
+        Password::new(text.to_owned())
+    }
+
+    #[test]
+    fn the_right_password_opens_a_protected_share() {
+        check_password(&share_hash(Some("hunter2")), Some(&password("hunter2"))).unwrap();
+    }
+
+    #[test]
+    fn a_protected_share_without_a_password_names_the_flag() {
+        let error = check_password(&share_hash(Some("hunter2")), None).unwrap_err();
+        assert_eq!(error.to_string(), "this share is password-protected — pass --password=<pw>");
+    }
+
+    #[test]
+    fn a_wrong_password_is_refused() {
+        let error = check_password(&share_hash(Some("hunter2")), Some(&password("wrong"))).unwrap_err();
+        assert_eq!(error.to_string(), "wrong password");
+    }
+
+    #[test]
+    fn an_open_share_refuses_a_password() {
+        let error = check_password(&share_hash(None), Some(&password("hunter2"))).unwrap_err();
+        assert_eq!(error.to_string(), "this mesh has no password — drop --password");
+    }
+
+    #[test]
+    fn an_open_share_needs_no_password() {
+        check_password(&share_hash(None), None).unwrap();
+    }
+
+    #[test]
+    fn a_protected_hash_does_not_hold_the_password() {
+        assert!(!share_hash(Some("hunter2")).contains("hunter2"));
+    }
+
+    #[test]
+    fn a_bad_hash_is_an_error() {
+        assert!(check_password("not a hash", None).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_protected_ticket_without_the_password_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.md");
+        std::fs::write(&source, "secret").unwrap();
+        let sha = sha256_bytes(b"secret");
+        let password = Some(Password::new("hunter2".to_owned()));
+        let blobs = BlobServer::start(blob_lookups(), spool_dir(), password, PayloadPath::RelayAllowed).await.unwrap();
+        let ticket = blobs.register(&source, ContentId::new(&sha)).await.unwrap().encode();
+
+        let gate = Gate::default();
+        gate.set_wanted("start.md", &sha, &ticket);
+
+        let consumer = Arc::new(Consumer::<Endpoint>::new());
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            download_file(&dir.path().join("start.md"), "start.md", &sha, &ticket, &gate, move |ticket, progress| {
+                fetch_blob(consumer.clone(), ticket, progress, None)
+            }),
         )
         .await;
 
