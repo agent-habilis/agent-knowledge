@@ -74,6 +74,11 @@ impl VersionVector {
         self.counters.is_empty()
     }
 
+    /// How many actors have a counter.
+    pub fn len(&self) -> usize {
+        self.counters.len()
+    }
+
     /// The version after a local change on `device`.
     #[must_use]
     pub fn bumped(&self, device: &DeviceId) -> Self {
@@ -108,6 +113,14 @@ impl VersionVector {
             (true, false) => Causality::Greater,
             (false, true) => Causality::Lesser,
             (true, true) => Causality::Concurrent,
+        }
+    }
+}
+
+impl FromIterator<(DeviceId, u64)> for VersionVector {
+    fn from_iter<I: IntoIterator<Item = (DeviceId, u64)>>(counters: I) -> Self {
+        Self {
+            counters: counters.into_iter().filter(|(_, counter)| *counter > 0).collect(),
         }
     }
 }

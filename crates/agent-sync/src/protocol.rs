@@ -24,9 +24,23 @@ pub const INDEX_BATCH_BYTES: usize = 512 * 1024;
 /// Room for the message envelope around a batch of entries.
 const ENVELOPE_BYTES: usize = 64;
 
-/// The most chunks one index entry may list, so any entry fits a frame on its own: about 15 GiB
-/// at 64 KiB a chunk. The engine refuses to index or accept a larger file.
-pub const MAX_FILE_CHUNKS: usize = (MAX_FRAME_BYTES - 64 * 1024) / 33;
+/// The most one encoded index entry may take, so any entry fits a frame on its own.
+pub const MAX_ENTRY_BYTES: usize = MAX_FRAME_BYTES - 4 * 1024;
+
+/// The most chunks one index entry may list: about 14 GiB at 64 KiB a chunk, leaving 1 MiB of the
+/// entry for its name and version vector. The engine refuses to index or accept a larger file.
+pub const MAX_FILE_CHUNKS: usize = (MAX_ENTRY_BYTES - 1024 * 1024) / 33;
+
+/// True if `info` encodes within [`MAX_ENTRY_BYTES`]. Cheap for the common case: an entry whose
+/// size bound is far below the limit is not serialized to find out.
+pub fn entry_fits(info: &FileInfo) -> bool {
+    let actors = info.version.len();
+    let bound = 33 * info.chunks.len() + 128 * actors + info.name.len() + 256;
+    if bound < MAX_ENTRY_BYTES / 2 {
+        return true;
+    }
+    postcard::to_allocvec(info).is_ok_and(|bytes| bytes.len() <= MAX_ENTRY_BYTES)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
