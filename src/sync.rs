@@ -1,9 +1,10 @@
 //! Two-way live sync of one folder with every other member of a mesh.
 //!
-//! The mesh `state` document is the file list: `{"files": {"<rel/path>": {"sha256", "ticket"}}}`.
-//! It is an automerge CRDT, so concurrent writes from both sides merge, and the last write to one
-//! path wins. File bytes do not fit in a gossip frame, so each entry holds a blob ticket that a
-//! peer redeems against the author's blob server.
+//! The mesh `state` document is the file list. Each member writes its own slice,
+//! `{"<author key>": {"files": {"<rel/path>": {"sha256", "ticket", "at"}}}}`, and a delete is a
+//! tombstone `{"deleted": true, "at"}`. A reader takes the newest entry per path across slices.
+//! File bytes do not fit in a gossip frame, so each entry holds a blob ticket that a peer redeems
+//! against the author's blob server.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -63,6 +64,7 @@ pub async fn run(
         member,
         blobs,
         known: HashMap::new(),
+        retry: false,
     };
 
     folder.reconcile().await;
@@ -82,7 +84,13 @@ pub async fn run(
                 }
             }
             Some(()) = ticks.recv() => folder.publish_local().await,
-            _ = every.tick() => folder.reconcile().await,
+            _ = every.tick() => {
+                // A write the mesh refused (rate limit, frame size) gets no new watcher tick.
+                if folder.retry {
+                    folder.publish_local().await;
+                }
+                folder.reconcile().await;
+            }
         }
     }
     folder.blobs.shutdown().await;
@@ -180,14 +188,18 @@ struct Folder {
     /// The sha256 of each path as both the disk and the document last agreed on it.
     /// A watcher tick or a document entry that matches it is our own echo, and is skipped.
     known: HashMap<String, String>,
+    /// The last `publish_local` left a change unpublished, so the next timer tick retries it.
+    retry: bool,
 }
 
 impl Folder {
     async fn publish_local(&mut self) {
+        self.retry = false;
         let disk = match scan::scan(&self.root) {
             Ok(disk) => disk,
             Err(error) => {
                 eprintln!("scan failed: {error}");
+                self.retry = true;
                 return emit("error", json!({ "op": "scan", "error": error.to_string() }));
             }
         };
@@ -203,6 +215,7 @@ impl Folder {
                 }
                 Err(error) => {
                     eprintln!("publish {path} failed: {error:#}");
+                    self.retry = true;
                     emit(
                         "error",
                         json!({ "op": "index", "path": path, "error": format!("{error:#}") }),
@@ -217,7 +230,12 @@ impl Folder {
             .cloned()
             .collect();
         for path in gone {
-            match self.merge(json!({ "files": { &path: null } })).await {
+            // A tombstone, not a null: each member writes only its own slice of the document, so
+            // a delete must outrank the other members' older entries for the path.
+            match self
+                .merge(json!({ "files": { &path: { "deleted": true, "at": now_ms() } } }))
+                .await
+            {
                 Ok(()) => {
                     eprintln!("↑ deleted {path}");
                     emit("indexed", json!({ "path": path, "deleted": true }));
@@ -225,6 +243,7 @@ impl Folder {
                 }
                 Err(error) => {
                     eprintln!("delete {path} failed: {error:#}");
+                    self.retry = true;
                     emit(
                         "error",
                         json!({ "op": "index_delete", "path": path, "error": format!("{error:#}") }),
@@ -240,15 +259,15 @@ impl Folder {
             .register(&self.root.join(path), ContentId::new(sha))
             .await
             .map_err(|error| anyhow!("{error}"))?;
-        self.merge(json!({ "files": { path: { "sha256": sha, "ticket": ticket.encode() } } }))
-            .await
+        let entry = json!({ "sha256": sha, "ticket": ticket.encode(), "at": now_ms() });
+        self.merge(json!({ "files": { path: entry } })).await
     }
 
     async fn merge(&self, merge: Value) -> Result<()> {
         self.member
             .request(|reply| Request::Messaging(Messaging::StateMerge { merge, reply }))
             .await
-            .and_then(|sent| sent)
+            .map_err(|error| anyhow!("{error}"))?
             .map_err(|error| anyhow!("{error}"))
     }
 
@@ -267,9 +286,8 @@ impl Folder {
 
     /// Make the disk match the document, for every path the document or `known` names.
     async fn apply(&mut self, document: &Value) {
-        let empty = serde_json::Map::new();
-        let files = document.get("files").and_then(Value::as_object).unwrap_or(&empty);
-        for (path, entry) in files {
+        let view = newest_entries(document);
+        for (path, entry) in &view {
             let (Some(sha), Some(ticket)) = (entry["sha256"].as_str(), entry["ticket"].as_str()) else {
                 continue;
             };
@@ -294,7 +312,9 @@ impl Folder {
         let gone: Vec<String> = self
             .known
             .keys()
-            .filter(|path| !files.contains_key(*path))
+            // Only a tombstone deletes. A path no slice names yet is one we published that the
+            // document we read has not merged: lag, not a delete.
+            .filter(|path| view.get(*path).is_some_and(|entry| entry["deleted"] == true))
             .cloned()
             .collect();
         for path in gone {
@@ -330,6 +350,40 @@ impl Folder {
         }
         write_atomic(&local, &bytes).await
     }
+}
+
+/// The newest entry for each path across every member's slice of the document.
+///
+/// The state document is keyed by author: `{"<author key>": {"files": {"<path>": entry}}}`, and
+/// a member writes only its own slice. An entry is `{sha256, ticket, at}` or a tombstone
+/// `{deleted: true, at}`; the highest `at` wins, ties broken by the author key.
+fn newest_entries(document: &Value) -> HashMap<String, Value> {
+    let mut newest: HashMap<String, (u64, String, Value)> = HashMap::new();
+    let Some(slices) = document.as_object() else {
+        return HashMap::new();
+    };
+    for (author, slice) in slices {
+        let Some(files) = slice.get("files").and_then(Value::as_object) else {
+            continue;
+        };
+        for (path, entry) in files {
+            let at = entry["at"].as_u64().unwrap_or(0);
+            let wins = newest
+                .get(path)
+                .is_none_or(|(best_at, best_author, _)| (at, author) > (*best_at, best_author));
+            if wins {
+                newest.insert(path.clone(), (at, author.clone(), entry.clone()));
+            }
+        }
+    }
+    newest.into_iter().map(|(path, (_, _, entry))| (path, entry)).collect()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// Write through a hidden sibling and rename it, so an editor never sees half a file.
@@ -370,4 +424,37 @@ fn spool_dir() -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let instance = NEXT.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!("agent-knowledge-{}-{instance}", std::process::id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_entry_wins_across_author_slices() {
+        let document = json!({
+            "alice": { "files": {
+                "a.md": { "sha256": "old", "ticket": "t", "at": 1 },
+                "b.md": { "sha256": "b", "ticket": "t", "at": 5 },
+            }},
+            "bob": { "files": {
+                "a.md": { "sha256": "new", "ticket": "t", "at": 2 },
+                "b.md": { "deleted": true, "at": 6 },
+            }},
+        });
+        let view = newest_entries(&document);
+        assert_eq!(view["a.md"]["sha256"], "new");
+        assert_eq!(view["b.md"]["deleted"], true);
+    }
+
+    #[test]
+    fn equal_times_break_ties_by_author_and_non_objects_are_empty() {
+        let document = json!({
+            "alice": { "files": { "x": { "sha256": "from-alice", "ticket": "t", "at": 3 } } },
+            "bob": { "files": { "x": { "sha256": "from-bob", "ticket": "t", "at": 3 } } },
+        });
+        assert_eq!(newest_entries(&document)["x"]["sha256"], "from-bob");
+        assert!(newest_entries(&json!({})).is_empty());
+        assert!(newest_entries(&json!([])).is_empty());
+    }
 }
