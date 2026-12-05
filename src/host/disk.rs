@@ -225,16 +225,27 @@ impl Disk {
         }
     }
 
-    pub fn make_dir(&self, path: &str, expect: &Expect) -> Outcome {
+    pub fn make_dir(&self, path: &str, expect: &Expect, conflict_copy: Option<&str>) -> Outcome {
         let Some(target) = self.resolve(path) else {
             return Outcome::Failed;
+        };
+        let copy = match conflict_copy {
+            None => None,
+            Some(copy) => match self.resolve(copy) {
+                Some(copy) => Some(copy),
+                None => return Outcome::Failed,
+            },
         };
         if !self.matches(&target, expect) {
             return Outcome::Changed;
         }
         let result = (|| -> io::Result<()> {
             if matches!(expect, Expect::File(_)) {
-                fs::remove_file(&target)?;
+                // A file losing a conflict to a dir is kept as its conflict copy.
+                match &copy {
+                    Some(copy) => fs::rename(&target, copy)?,
+                    None => fs::remove_file(&target)?,
+                }
             }
             fs::create_dir_all(&target)
         })();

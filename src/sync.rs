@@ -89,6 +89,7 @@ pub async fn run(
         next_generation: 0,
         published: Value::Null,
         dirty: false,
+        failed_writes: BTreeSet::new(),
     };
 
     host.publish_address().await;
@@ -196,11 +197,14 @@ struct Host {
     published: Value,
     /// The engine asked for a persist since the last save.
     dirty: bool,
+    /// Paths with a staging write that failed: their next commit is refused.
+    failed_writes: BTreeSet<String>,
 }
 
 impl Host {
     fn scan(&mut self) {
-        self.engine.set_ignore(load_ignore(&self.disk));
+        let actions = self.engine.set_ignore(load_ignore(&self.disk));
+        self.run(actions);
         let scan = tokio::task::block_in_place(|| self.disk.scan(self.engine.index()));
         let scan = match scan {
             Ok(scan) => scan,
@@ -318,6 +322,7 @@ impl Host {
                 self.engine.chunk_read(read, data)
             }
             Action::Stage { path, size } => {
+                self.failed_writes.remove(&path);
                 if let Err(error) = self.disk.stage(&path, size) {
                     emit(
                         "error",
@@ -332,6 +337,8 @@ impl Host {
                         "error",
                         json!({ "op": "write", "path": path, "error": error.to_string() }),
                     );
+                    // The engine's contract: the next commit of this path must fail.
+                    self.failed_writes.insert(path);
                 }
                 vec![]
             }
@@ -342,13 +349,21 @@ impl Host {
                 mtime_ns,
                 executable,
             } => {
-                let outcome = self
-                    .disk
-                    .commit(&path, &expect, conflict_copy.as_deref(), mtime_ns, executable);
+                let outcome = if self.failed_writes.remove(&path) {
+                    self.disk.unstage(&path);
+                    agent_sync::engine::Outcome::Failed
+                } else {
+                    self.disk
+                        .commit(&path, &expect, conflict_copy.as_deref(), mtime_ns, executable)
+                };
                 self.engine.done(&path, outcome, now)
             }
-            Action::MakeDir { path, expect } => {
-                let outcome = self.disk.make_dir(&path, &expect);
+            Action::MakeDir {
+                path,
+                expect,
+                conflict_copy,
+            } => {
+                let outcome = self.disk.make_dir(&path, &expect, conflict_copy.as_deref());
                 self.engine.done(&path, outcome, now)
             }
             Action::Remove { path, expect } => {

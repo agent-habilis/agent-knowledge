@@ -448,10 +448,18 @@ impl Sim {
                 };
                 self.devices[d].engine.done(&path, outcome, now)
             }
-            Action::MakeDir { path, expect } => {
+            Action::MakeDir {
+                path,
+                expect,
+                conflict_copy,
+            } => {
                 let device = &mut self.devices[d];
                 let outcome = if device.disk.matches(&path, &expect) {
-                    device.disk.files.remove(&path);
+                    if let Some(file) = device.disk.files.remove(&path)
+                        && let Some(copy) = conflict_copy
+                    {
+                        device.disk.files.insert(copy, file);
+                    }
                     device.disk.make_parents(&path);
                     device.disk.dirs.insert(path.clone());
                     Outcome::Done
@@ -946,4 +954,154 @@ fn a_local_edit_during_a_pull_is_not_overwritten() {
     let all: BTreeSet<Vec<u8>> = sim.device("a").disk.files.values().map(|f| f.bytes.clone()).collect();
     assert!(all.contains(&b"edit on b"[..]), "b's edit survives: {all:?}");
     assert!(all.contains(&b"v2 from a"[..]), "a's edit survives: {all:?}");
+}
+
+// ── Regressions from review ───────────────────────────────────────────
+
+impl Sim {
+    /// Deliver every frame in flight, without rescanning anyone: lets a test change a disk
+    /// behind its engine's back.
+    fn drain_wire(&mut self) {
+        while let Some((from, to, frame)) = self.wire.pop_front() {
+            self.deliver(from, to, frame);
+        }
+    }
+}
+
+#[test]
+fn a_hub_between_two_concurrent_editors_converges_everyone() {
+    // a - b - c, with no a-c link: b relays. a and c edit the same file while cut off from b.
+    let mut sim = Sim::new(&["a", "b", "c"]);
+    sim.write("a", "x.md", b"base");
+    sim.settle();
+    sim.connect("a", "b");
+    sim.connect("b", "c");
+    sim.settle();
+    sim.assert_converged(&["a", "b", "c"]);
+
+    let (a, b, c) = (sim.idx("a"), sim.idx("b"), sim.idx("c"));
+    sim.disconnect(a, b);
+    sim.disconnect(b, c);
+    sim.write("a", "x.md", b"edit from a");
+    sim.write("c", "x.md", b"edit from c");
+    sim.settle();
+    sim.connect("a", "b");
+    sim.connect("b", "c");
+    sim.settle();
+
+    sim.assert_converged(&["a", "b", "c"]);
+    let all: BTreeSet<Vec<u8>> = sim.device("b").disk.files.values().map(|f| f.bytes.clone()).collect();
+    assert!(
+        all.contains(&b"edit from a"[..]) && all.contains(&b"edit from c"[..]),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn an_index_reset_does_not_reuse_version_counters() {
+    let mut sim = Sim::new(&["a", "b"]);
+    sim.write("a", "x.md", b"v1");
+    sim.settle();
+    sim.connect_all();
+    sim.settle();
+
+    // a loses its index, and its file changes before the first scan of the new index.
+    sim.stop("a");
+    sim.wipe_index("a");
+    sim.write("a", "x.md", b"edited after the reset");
+    sim.start("a");
+    sim.connect_all();
+    sim.settle();
+
+    sim.assert_converged(&["a", "b"]);
+    let all: BTreeSet<Vec<u8>> = sim.device("b").disk.files.values().map(|f| f.bytes.clone()).collect();
+    assert!(
+        all.contains(&b"edited after the reset"[..]),
+        "a's edit reached b: {all:?}"
+    );
+}
+
+#[test]
+fn a_bad_chunk_source_is_skipped_for_another_holder() {
+    let mut sim = Sim::new(&["b", "c", "d"]);
+    let bytes = pseudo_random(256 * 1024, 11);
+    sim.write("b", "data.bin", &bytes);
+    sim.settle();
+    sim.stop("d");
+    sim.connect("b", "c");
+    sim.settle();
+    sim.assert_converged(&["b", "c"]);
+
+    // b's copy rots behind its engine's back: b still announces it, but can no longer serve it.
+    let b = sim.idx("b");
+    sim.devices[b].disk.files.get_mut("data.bin").unwrap().bytes = pseudo_random(256 * 1024, 99);
+    sim.start("d");
+    sim.connect("b", "d");
+    sim.connect("c", "d");
+    sim.drain_wire();
+
+    assert_eq!(
+        sim.read("d", "data.bin").as_deref(),
+        Some(&bytes[..]),
+        "d got the file from c"
+    );
+    let c = sim.device("c").id.clone();
+    assert!(
+        sim.device("d")
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ChunkFetched { from, .. } if from == &c))
+    );
+}
+
+#[test]
+fn nothing_but_hello_is_answered_before_the_handshake() {
+    let a = DeviceId::new("a").unwrap();
+    let b = DeviceId::new("b").unwrap();
+    let mut index = Index::new(b.clone(), 1);
+    let map = ChunkMap::build(b"secret");
+    index.record_local(agent_sync::file::FileInfo {
+        name: "secret.md".into(),
+        kind: FileKind::File,
+        size: map.size(),
+        mtime_ns: 1,
+        executable: false,
+        deleted: false,
+        version: Default::default(),
+        modified_by: b.clone(),
+        sequence: 0,
+        chunks: map.leaves().iter().copied().map(Digest::from).collect(),
+        root: map.root().into(),
+    });
+    let hash = Digest::from(map.leaves()[0]);
+    let mut engine = Engine::new(FOLDER, index, Ignore::default());
+    engine.peer_connected(a.clone());
+    let actions = engine.message(&a, Message::ChunkRequest { id: 1, hash }, 0);
+    assert!(
+        actions.is_empty(),
+        "a chunk request before Hello is dropped: {actions:?}"
+    );
+}
+
+#[test]
+fn a_file_too_large_for_one_entry_is_not_indexed() {
+    let a = DeviceId::new("a").unwrap();
+    let mut engine = Engine::new(FOLDER, Index::new(a, 1), Ignore::default());
+    let too_many = agent_sync::protocol::MAX_FILE_CHUNKS + 1;
+    let observed = Observed {
+        name: "huge.bin".into(),
+        kind: FileKind::File,
+        size: too_many as u64 * 64 * 1024,
+        mtime_ns: 1,
+        executable: false,
+        chunks: vec![Digest([1; 32]); too_many],
+        root: Digest([2; 32]),
+    };
+    let actions = engine.local_scan(vec![observed], 0);
+    assert!(engine.index().get("huge.bin").is_none());
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Event(Event::Error { op, .. }) if op == "index"))
+    );
 }

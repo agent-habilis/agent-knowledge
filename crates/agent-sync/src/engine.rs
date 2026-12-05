@@ -39,7 +39,7 @@ pub enum ReadPurpose {
     Serve { peer: DeviceId, id: u64 },
     /// To reuse a chunk we already have instead of fetching it: position `chunk` of the pull
     /// for `path`.
-    Reuse { path: String, chunk: usize },
+    Reuse { path: String, chunk: usize, pull: u64 },
 }
 
 /// A chunk the host must read: `len` bytes at `offset` of the local file `path`, expected to
@@ -115,7 +115,9 @@ pub enum Action {
         path: String,
         size: u64,
     },
-    /// Write verified bytes into the staging file for `path`.
+    /// Write verified bytes into the staging file for `path`. If a write fails, the host must
+    /// answer the next `Commit` for `path` with [`Outcome::Failed`] (and drop the staging file),
+    /// so a partial file is never installed; the pull is retried on the next scan.
     Write {
         path: String,
         offset: u64,
@@ -131,10 +133,12 @@ pub enum Action {
         mtime_ns: i128,
         executable: bool,
     },
-    /// Create the dir `path`, replacing what `expect` describes. Answer with [`Engine::done`].
+    /// Create the dir `path`, replacing what `expect` describes. If `conflict_copy` is set, move
+    /// the file at `path` there first instead of deleting it. Answer with [`Engine::done`].
     MakeDir {
         path: String,
         expect: Expect,
+        conflict_copy: Option<String>,
     },
     /// Remove the file or the empty dir at `path`. Answer with [`Engine::done`].
     Remove {
@@ -182,9 +186,25 @@ struct Peer {
     in_flight: usize,
 }
 
+/// The next chunk position `pump` gives a source.
+struct Next {
+    chunk: usize,
+    hash: Digest,
+    root: Digest,
+    pull: u64,
+    reuse: bool,
+    failed: BTreeSet<DeviceId>,
+}
+
 /// A file being pulled from peers.
 #[derive(Debug)]
 struct Pull {
+    /// Tells this pull apart from a later one for the same path, for reads still in flight.
+    id: u64,
+    /// Chunk positions whose local copy failed to read: fetched from peers from now on.
+    no_reuse: BTreeSet<usize>,
+    /// Peers that answered a chunk position with nothing or with bad bytes.
+    failed: BTreeMap<usize, BTreeSet<DeviceId>>,
     /// The entry we will adopt once committed (version already merged for a conflict).
     target: FileInfo,
     expect: Expect,
@@ -233,6 +253,7 @@ pub struct Engine {
     reuse_reads: BTreeMap<String, usize>,
     /// Pulls with chunks waiting for a source: the only ones `pump` has to look at.
     waiting: BTreeSet<String>,
+    next_pull: u64,
 }
 
 impl Engine {
@@ -253,6 +274,7 @@ impl Engine {
             won: BTreeMap::new(),
             reuse_reads: BTreeMap::new(),
             waiting: BTreeSet::new(),
+            next_pull: 1,
         }
     }
 
@@ -264,8 +286,24 @@ impl Engine {
         self.index.device()
     }
 
-    pub fn set_ignore(&mut self, ignore: Ignore) {
+    /// Replace the ignore rules. A pull for a path the new rules ignore is dropped before it
+    /// can commit.
+    pub fn set_ignore(&mut self, ignore: Ignore) -> Vec<Action> {
+        let mut out = Vec::new();
+        if ignore == self.ignore {
+            return out;
+        }
         self.ignore = ignore;
+        let ignored: Vec<String> = self
+            .pulls
+            .keys()
+            .filter(|name| self.ignore.is_ignored(name, false))
+            .cloned()
+            .collect();
+        for name in ignored {
+            self.cancel_pull(&name, &mut out);
+        }
+        out
     }
 
     /// True while a path is being pulled or changed on the host's behalf. A host scan should not
@@ -291,6 +329,21 @@ impl Engine {
         for item in observed {
             if self.ignore.is_ignored(&item.name, item.kind == FileKind::Dir) || self.is_busy(&item.name) {
                 seen.insert(item.name.clone());
+                continue;
+            }
+            if item.chunks.len() > protocol::MAX_FILE_CHUNKS {
+                // Too large for one index entry: keep it out of the index (and so off every
+                // peer) rather than announce what cannot be sent.
+                seen.insert(item.name.clone());
+                out.push(Action::Event(Event::Error {
+                    op: "index".into(),
+                    path: Some(item.name.clone()),
+                    error: format!(
+                        "{} chunks exceed the limit of {}",
+                        item.chunks.len(),
+                        protocol::MAX_FILE_CHUNKS
+                    ),
+                }));
                 continue;
             }
             seen.insert(item.name.clone());
@@ -387,7 +440,12 @@ impl Engine {
 
     pub fn message(&mut self, peer: &DeviceId, message: Message, now_secs: i64) -> Vec<Action> {
         let mut out = Vec::new();
-        if !self.peers.contains_key(peer) {
+        let Some(state) = self.peers.get(peer) else {
+            return out;
+        };
+        // Nothing but the handshake (and teardown) before a valid `Hello`: a request must not
+        // read a file for a peer whose folder and protocol were never checked.
+        if !state.ready && !matches!(message, Message::Hello { .. } | Message::Close { .. } | Message::Ping) {
             return out;
         }
         match message {
@@ -445,22 +503,29 @@ impl Engine {
                     });
                 }
             }
-            ReadPurpose::Reuse { path, chunk } => match data {
-                Some(bytes) => {
-                    if let Some(pull) = self.pulls.get_mut(&path) {
-                        pull.reused += 1;
+            ReadPurpose::Reuse { path, chunk, pull } => {
+                // A read for a pull that was replaced since is stale: its count was released
+                // above, and its bytes belong to another version.
+                if self.pulls.get(&path).is_some_and(|current| current.id == pull) {
+                    match data {
+                        Some(bytes) => {
+                            if let Some(current) = self.pulls.get_mut(&path) {
+                                current.reused += 1;
+                            }
+                            self.write_chunk(&path, chunk, bytes, &mut out);
+                        }
+                        None => {
+                            // The local copy moved on: fetch this position from a peer instead.
+                            if let Some(current) = self.pulls.get_mut(&path) {
+                                current.no_reuse.insert(chunk);
+                                current.queued.push_back(chunk);
+                                self.waiting.insert(path);
+                            }
+                            self.pump(&mut out);
+                        }
                     }
-                    self.write_chunk(&path, chunk, bytes, &mut out);
                 }
-                None => {
-                    // The local copy moved on: fetch this chunk from a peer instead.
-                    if let Some(pull) = self.pulls.get_mut(&path) {
-                        pull.queued.push_back(chunk);
-                        self.waiting.insert(path);
-                    }
-                    self.pump(&mut out);
-                }
-            },
+            }
         }
         if source_released {
             // A delete of the source may have waited for this read.
@@ -616,6 +681,9 @@ impl Engine {
         if self.ignore.is_ignored(&info.name, info.kind == FileKind::Dir) {
             return Some("ignored".into());
         }
+        if info.chunks.len() > protocol::MAX_FILE_CHUNKS {
+            return Some("too many chunks for one entry".into());
+        }
         if (info.deleted || info.kind == FileKind::Dir) && (!info.chunks.is_empty() || info.size != 0) {
             return Some("a dir or tombstone with content".into());
         }
@@ -666,8 +734,9 @@ impl Engine {
                 self.write_chunk(&request.path, request.chunk, bytes, out);
             }
             None => {
-                // Missing or corrupt: try again, from this or another source.
+                // Missing or corrupt: try again, from another source first.
                 if let Some(pull) = self.pulls.get_mut(&request.path) {
+                    pull.failed.entry(request.chunk).or_default().insert(peer.clone());
                     pull.queued.push_back(request.chunk);
                     self.waiting.insert(request.path);
                 }
@@ -705,24 +774,57 @@ impl Engine {
         self.flush_dirs(out);
     }
 
-    /// The newest entry any peer announced for `name`. Of two concurrent ones, the first peer's
-    /// is kept; it is resolved against ours, and the other follows once that peer has seen it.
+    /// The entry for `name` this device should act on next. Of entries that supersede each
+    /// other, the newest. Of concurrent ones, the one the conflict rule picks, so every device
+    /// converges on the same version; the others are resolved against it on the next plan.
     fn newest_remote(&self, name: &str) -> Option<FileInfo> {
-        let mut best: Option<&FileInfo> = None;
-        for (_, peer) in self.index.peers() {
-            if let Some(info) = peer.files.get(name)
-                && best.is_none_or(|best| info.version.compare(&best.version) == Causality::Greater)
-            {
-                best = Some(info);
-            }
-        }
-        best.cloned()
+        let candidates: Vec<&FileInfo> = self
+            .index
+            .peers()
+            .filter_map(|(_, peer)| peer.files.get(name))
+            .collect();
+        let maximal = candidates.iter().copied().filter(|info| {
+            !candidates
+                .iter()
+                .any(|other| other.version.compare(&info.version) == Causality::Greater)
+        });
+        maximal
+            .reduce(|best, info| {
+                if info.version == best.version {
+                    return best;
+                }
+                let left = Side {
+                    mtime_ns: best.mtime_ns,
+                    device: &best.modified_by,
+                    deleted: best.deleted,
+                };
+                let right = Side {
+                    mtime_ns: info.mtime_ns,
+                    device: &info.modified_by,
+                    deleted: info.deleted,
+                };
+                match conflict::winner(&left, &right) {
+                    Winner::Left => best,
+                    Winner::Right => info,
+                }
+            })
+            .cloned()
     }
 
     fn decide(&mut self, remote: FileInfo, now_secs: i64, out: &mut Vec<Action>) {
         let name = remote.name.clone();
-        if self.pending.contains_key(&name) || self.deferred_dirs.contains_key(&name) || self.held.contains(&name) {
+        if self.pending.contains_key(&name)
+            || self.held.contains(&name)
+            || self.ignore.is_ignored(&name, remote.kind == FileKind::Dir)
+        {
             return;
+        }
+        if let Some(deferred) = self.deferred_dirs.get(&name) {
+            if deferred.version == remote.version {
+                return;
+            }
+            // A newer entry replaced the tombstone this dir was waiting to apply.
+            self.deferred_dirs.remove(&name);
         }
         if let Some(pull) = self.pulls.get(&name) {
             if pull.target.version == remote.version || pull.committing {
@@ -745,8 +847,9 @@ impl Engine {
             Causality::Lesser | Causality::Equal => {}
             Causality::Greater => {
                 if local.same_content(&remote) {
-                    self.index.adopt(remote);
+                    let adopted = self.index.adopt(remote).clone();
                     out.push(Action::Persist);
+                    self.broadcast(vec![adopted], out);
                 } else {
                     self.apply(remote, expect_of(&local), None, out);
                 }
@@ -759,8 +862,9 @@ impl Engine {
         // Whatever happens, the result has seen both sides.
         remote.version = remote.version.merged(&local.version);
         if local.same_content(&remote) {
-            self.index.adopt(remote);
+            let adopted = self.index.adopt(remote).clone();
             out.push(Action::Persist);
+            self.broadcast(vec![adopted], out);
             return;
         }
         let ours = Side {
@@ -825,6 +929,7 @@ impl Engine {
             out.push(Action::MakeDir {
                 path: name.clone(),
                 expect,
+                conflict_copy,
             });
             self.pending.insert(name, Pending::MakeDir(target));
             return;
@@ -842,7 +947,11 @@ impl Engine {
             queued: (0..count).collect(),
             reused: 0,
             committing: false,
+            id: self.next_pull,
+            no_reuse: BTreeSet::new(),
+            failed: BTreeMap::new(),
         };
+        self.next_pull += 1;
         self.pulls.insert(name.clone(), pull);
         self.waiting.insert(name.clone());
         if count == 0 {
@@ -876,17 +985,33 @@ impl Engine {
                 self.waiting.remove(&name);
                 continue;
             }
-            while let Some((chunk, hash, root)) = self.pulls.get_mut(&name).and_then(|pull| {
+            while let Some(next) = self.pulls.get_mut(&name).and_then(|pull| {
                 let chunk = pull.queued.pop_front()?;
-                Some((chunk, pull.target.chunks[chunk], pull.target.root))
+                Some(Next {
+                    chunk,
+                    hash: pull.target.chunks[chunk],
+                    root: pull.target.root,
+                    pull: pull.id,
+                    reuse: !pull.no_reuse.contains(&chunk),
+                    failed: pull.failed.get(&chunk).cloned().unwrap_or_default(),
+                })
             }) {
-                if let Some((local, position)) = self.index.find_chunk(&hash) {
+                let Next {
+                    chunk,
+                    hash,
+                    root,
+                    pull: pull_id,
+                    reuse,
+                    failed,
+                } = next;
+                if let Some((local, position)) = self.index.find_chunk(&hash).filter(|_| reuse) {
                     *self.reuse_reads.entry(local.name.clone()).or_insert(0) += 1;
                     let offset = position as u64 * CHUNK_BYTES;
                     out.push(Action::Read(ChunkRead {
                         purpose: ReadPurpose::Reuse {
                             path: name.clone(),
                             chunk,
+                            pull: pull_id,
                         },
                         path: local.name.clone(),
                         offset,
@@ -895,9 +1020,11 @@ impl Engine {
                     }));
                     continue;
                 }
-                let Some(source) = self.pick_source(&name, &root, &hash) else {
-                    // Nobody connected has it now; a later connect or index retries.
+                let Some(source) = self.pick_source(&name, &root, &hash, &failed) else {
+                    // Nobody connected has it now, or every holder failed it. A later connect,
+                    // index or response retries; failed holders get another turn then.
                     if let Some(pull) = self.pulls.get_mut(&name) {
+                        pull.failed.remove(&chunk);
                         pull.queued.push_front(chunk);
                     }
                     break;
@@ -929,8 +1056,11 @@ impl Engine {
     ///
     /// If none has the file's exact content, fall back to any connected peer that announced the
     /// chunk in some other file or version: a chunk is a chunk, wherever it lives.
-    fn pick_source(&self, name: &str, root: &Digest, hash: &Digest) -> Option<DeviceId> {
+    fn pick_source(&self, name: &str, root: &Digest, hash: &Digest, failed: &BTreeSet<DeviceId>) -> Option<DeviceId> {
         let usable = |device: DeviceId| {
+            if failed.contains(&device) {
+                return None;
+            }
             let state = self.peers.get(&device)?;
             (state.ready && state.in_flight < MAX_IN_FLIGHT_PER_PEER).then_some((state.in_flight, device))
         };
@@ -939,7 +1069,7 @@ impl Engine {
             .index
             .holders(name, root)
             .into_iter()
-            .filter(|device| self.peers.contains_key(device))
+            .filter(|device| self.peers.contains_key(device) && !failed.contains(device))
             .collect();
         if !holders.is_empty() {
             // Busy holders are waited for, not routed around: the fallback scans every entry.
@@ -1013,6 +1143,13 @@ impl Engine {
         ready.sort_by_key(|dir| std::cmp::Reverse(dir.matches('/').count()));
         for dir in ready {
             if let Some(target) = self.deferred_dirs.remove(&dir) {
+                // Still the entry to apply? A newer one may have replaced the tombstone.
+                if self
+                    .newest_remote(&dir)
+                    .is_some_and(|newest| newest.version != target.version)
+                {
+                    continue;
+                }
                 out.push(Action::Remove {
                     path: dir.clone(),
                     expect: Expect::Dir,
