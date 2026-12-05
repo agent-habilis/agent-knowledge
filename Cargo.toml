@@ -3,6 +3,9 @@ name = "agent-knowledge"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["crates/agent-sync"]
+
 [dependencies]
 # Pinned to a release tag. Do not declare `iroh`:
 # habilis-network owns which iroh fork is in the graph.
