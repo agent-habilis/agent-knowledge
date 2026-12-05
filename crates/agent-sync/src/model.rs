@@ -74,6 +74,11 @@ impl VersionVector {
         self.counters.is_empty()
     }
 
+    /// The actors that have a counter.
+    pub fn actors(&self) -> impl Iterator<Item = &DeviceId> {
+        self.counters.keys()
+    }
+
     /// How many actors have a counter.
     pub fn len(&self) -> usize {
         self.counters.len()

@@ -112,13 +112,16 @@ async fn read_prelude(recv: &mut RecvStream) -> Result<DeviceId> {
     DeviceId::new(String::from_utf8(bytes)?).context("invalid device id in prelude")
 }
 
-/// Run a link: frames from `outgoing` are written, frames read are decoded and passed to
-/// `incoming`. Returns when either side ends; dropping the sender of `outgoing` closes the link.
-pub async fn drive(
+/// Run a link: frames from `outgoing` are written, and each one's charge is released from
+/// `queued` once on the wire. Frames read are decoded and sent to `incoming` through `wrap`; a
+/// full `incoming` makes the reader wait, which pushes back on the peer. Returns when either side
+/// ends or the connection is closed; dropping the sender of `outgoing` also ends it.
+pub async fn drive<T>(
     link: Link,
-    mut outgoing: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut outgoing: mpsc::UnboundedReceiver<(Vec<u8>, usize)>,
     queued: Arc<AtomicUsize>,
-    incoming: impl Fn(Message),
+    incoming: mpsc::Sender<T>,
+    wrap: impl Fn(Message) -> T,
 ) -> Result<()> {
     let Link {
         connection,
@@ -126,9 +129,9 @@ pub async fn drive(
         mut recv,
     } = link;
     let writer = async {
-        while let Some(frame) = outgoing.recv().await {
+        while let Some((frame, charge)) = outgoing.recv().await {
             send.write_all(&frame).await?;
-            queued.fetch_sub(frame.len(), Ordering::Relaxed);
+            queued.fetch_sub(charge, Ordering::Relaxed);
         }
         let _ = send.finish();
         anyhow::Ok(())
@@ -142,7 +145,9 @@ pub async fn drive(
             };
             decoder.push(&buffer[..read]);
             while let Some(message) = decoder.next_message()? {
-                incoming(message);
+                if incoming.send(wrap(message)).await.is_err() {
+                    return anyhow::Ok(());
+                }
             }
         }
     };
@@ -182,18 +187,17 @@ mod tests {
         assert_eq!(claimed, a);
 
         let (to_b, out_a) = mpsc::unbounded_channel();
-        let (got_tx, mut got_rx) = mpsc::unbounded_channel();
-        tokio::spawn(drive(link_a, out_a, Default::default(), |_| {}));
-        let (_keep, out_b) = mpsc::unbounded_channel::<Vec<u8>>();
-        tokio::spawn(drive(link_b, out_b, Default::default(), move |message| {
-            let _ = got_tx.send(message);
-        }));
-        to_b.send(encode(&Message::Ping).unwrap()).unwrap();
+        let (sink_a, _ignored) = mpsc::channel::<Message>(8);
+        tokio::spawn(drive(link_a, out_a, Default::default(), sink_a, |message| message));
+        let (got_tx, mut got_rx) = mpsc::channel(8);
+        let (_keep, out_b) = mpsc::unbounded_channel::<(Vec<u8>, usize)>();
+        tokio::spawn(drive(link_b, out_b, Default::default(), got_tx, |message| message));
+        to_b.send((encode(&Message::Ping).unwrap(), 0)).unwrap();
         let big = Message::ChunkResponse {
             id: 9,
             data: Some(vec![7; 200_000]),
         };
-        to_b.send(encode(&big).unwrap()).unwrap();
+        to_b.send((encode(&big).unwrap(), 0)).unwrap();
         assert_eq!(got_rx.recv().await, Some(Message::Ping));
         assert_eq!(got_rx.recv().await, Some(big));
     }

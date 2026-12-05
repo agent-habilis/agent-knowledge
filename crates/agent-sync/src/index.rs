@@ -84,6 +84,25 @@ impl Index {
         self.epoch
     }
 
+    /// Start a new incarnation of this index, keeping its entries. For an index that may have
+    /// lost its last changes (a crash before a save): a new epoch is a new actor, so no counter
+    /// it already announced is handed out again for other bytes, and peers resend their indexes
+    /// in full because our cursors may have rolled back.
+    pub fn rotate_epoch(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        let peers: Vec<DeviceId> = self.peers.keys().cloned().collect();
+        for peer in peers {
+            let epoch = self.peers[&peer].epoch;
+            self.reset_peer(&peer, epoch);
+        }
+    }
+
+    /// Forget what every peer announced, keeping our own entries: for an index reused on another
+    /// mesh, whose peers must not replay the old mesh's announcements.
+    pub fn forget_peers(&mut self) {
+        self.peers.clear();
+    }
+
     /// Who bumps version vectors: this device in this incarnation of its index. A device that
     /// lost its index starts counting again under a new actor, so a counter it hands out can
     /// never collide with one it handed out before the reset.

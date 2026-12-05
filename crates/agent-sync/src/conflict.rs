@@ -11,6 +11,9 @@ pub struct Side<'a> {
     /// The device that made this version.
     pub device: &'a DeviceId,
     pub deleted: bool,
+    /// The content root: the last tie-break, for two versions by one device with one mtime (a
+    /// device that lost its index and edited a file without changing its mtime).
+    pub root: [u8; 32],
 }
 
 /// Which side of a conflict wins.
@@ -24,8 +27,8 @@ pub enum Winner {
 ///
 /// 1. An edit beats a delete: no data is lost to a delete that raced an edit.
 /// 2. Otherwise the newer modification time wins.
-/// 3. On equal times, the higher device id wins. Every device sees the same ids, so every device
-///    picks the same winner.
+/// 3. On equal times, the higher device id wins, then the higher content root. Every device sees
+///    the same values, so every device picks the same winner.
 pub fn winner(left: &Side<'_>, right: &Side<'_>) -> Winner {
     if left.deleted != right.deleted {
         return if left.deleted { Winner::Right } else { Winner::Left };
@@ -33,8 +36,10 @@ pub fn winner(left: &Side<'_>, right: &Side<'_>) -> Winner {
     match left.mtime_ns.cmp(&right.mtime_ns) {
         std::cmp::Ordering::Greater => Winner::Left,
         std::cmp::Ordering::Less => Winner::Right,
-        std::cmp::Ordering::Equal if left.device >= right.device => Winner::Left,
-        std::cmp::Ordering::Equal => Winner::Right,
+        std::cmp::Ordering::Equal => match left.device.cmp(right.device).then(left.root.cmp(&right.root)) {
+            std::cmp::Ordering::Less => Winner::Right,
+            _ => Winner::Left,
+        },
     }
 }
 
@@ -105,7 +110,23 @@ mod tests {
             mtime_ns,
             device,
             deleted,
+            root: [0; 32],
         }
+    }
+
+    #[test]
+    fn same_device_and_mtime_breaks_on_the_root() {
+        let a = dev("a");
+        let left = Side {
+            root: [1; 32],
+            ..side(5, &a, false)
+        };
+        let right = Side {
+            root: [2; 32],
+            ..side(5, &a, false)
+        };
+        assert_eq!(winner(&left, &right), Winner::Right);
+        assert_eq!(winner(&right, &left), Winner::Left, "both sides agree");
     }
 
     #[test]

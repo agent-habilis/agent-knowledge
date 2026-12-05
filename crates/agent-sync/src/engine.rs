@@ -329,10 +329,11 @@ impl Engine {
 
     /// A complete scan of the folder: every path the host saw. A path the index holds as present
     /// that the scan did not see was deleted. `now_secs` names any conflict copy.
-    pub fn local_scan(&mut self, observed: Vec<Observed>, now_secs: i64) -> Vec<Action> {
+    pub fn local_scan(&mut self, observed: Vec<Observed>, skipped: Vec<String>, now_secs: i64) -> Vec<Action> {
         let mut out = Vec::new();
         let mut dirty: BTreeSet<String> = std::mem::take(&mut self.held);
-        let mut seen = BTreeSet::new();
+        // A path the host could not read is still there: neither a change nor a deletion.
+        let mut seen: BTreeSet<String> = skipped.into_iter().collect();
         let mut changed = Vec::new();
         for item in observed {
             if self.ignore.is_ignored(&item.name, item.kind == FileKind::Dir) || self.is_busy(&item.name) {
@@ -368,6 +369,23 @@ impl Engine {
                 chunks: item.chunks,
                 root: item.root,
             };
+            // The entry as it would be recorded, with its bumped version: an inherited version
+            // vector plus new chunks can outgrow a frame even when the chunk count alone fits.
+            let mut prospective = info.clone();
+            prospective.version = self
+                .index
+                .get(&info.name)
+                .map(|previous| previous.version.clone())
+                .unwrap_or_default()
+                .bumped(&self.index.actor());
+            if !protocol::entry_fits(&prospective) {
+                out.push(Action::Event(Event::Error {
+                    op: "index".into(),
+                    path: Some(info.name.clone()),
+                    error: "the entry would be too large to send".into(),
+                }));
+                continue;
+            }
             if let Some(recorded) = self.index.record_local(info) {
                 changed.push(recorded.clone());
             }
@@ -704,6 +722,26 @@ impl Engine {
                 self.waiting.insert(name.clone());
             }
         }
+        // Fresh source information for chunks: a peer that announces a chunk (under any path) gets
+        // another turn for it in every pull that needs it.
+        let announced: BTreeSet<Digest> = accepted
+            .iter()
+            .filter(|info| !info.deleted)
+            .flat_map(|info| info.chunks.iter().copied())
+            .collect();
+        if !announced.is_empty() {
+            for (name, pull) in &mut self.pulls {
+                let mut refreshed = false;
+                for (position, failed) in &mut pull.failed {
+                    if announced.contains(&pull.target.chunks[*position]) && failed.remove(peer) {
+                        refreshed = true;
+                    }
+                }
+                if refreshed {
+                    self.waiting.insert(name.clone());
+                }
+            }
+        }
         self.index.record_peer(peer, &accepted);
         out.push(Action::Persist);
         self.replan(names, now_secs, out);
@@ -830,11 +868,13 @@ impl Engine {
                     mtime_ns: best.mtime_ns,
                     device: &best.modified_by,
                     deleted: best.deleted,
+                    root: best.root.0,
                 };
                 let right = Side {
                     mtime_ns: info.mtime_ns,
                     device: &info.modified_by,
                     deleted: info.deleted,
+                    root: info.root.0,
                 };
                 match conflict::winner(&left, &right) {
                     Winner::Left => best,
@@ -914,11 +954,13 @@ impl Engine {
             mtime_ns: local.mtime_ns,
             device: &local.modified_by,
             deleted: local.deleted,
+            root: local.root.0,
         };
         let theirs = Side {
             mtime_ns: remote.mtime_ns,
             device: &remote.modified_by,
             deleted: remote.deleted,
+            root: remote.root.0,
         };
         match conflict::winner(&ours, &theirs) {
             Winner::Left => {

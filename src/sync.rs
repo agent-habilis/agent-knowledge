@@ -13,11 +13,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_sync::engine::{Action, Engine, Event};
+use agent_sync::engine::{Action, Engine, Event, Outcome};
 use agent_sync::ignore::Ignore;
 use agent_sync::model::DeviceId;
 use agent_sync::protocol::{Message, encode};
 use anyhow::{Context, Result, anyhow, bail};
+use habilis_network::iroh::endpoint::Connection;
 use habilis_network::iroh::{Endpoint, EndpointAddr, EndpointId};
 use habilis_network::membership::{self, Inspect, JoinOptions, Membership, Messaging, Request};
 use habilis_network::protocol::{Lookup, LookupOpts, RelayChoice, Transport};
@@ -36,9 +37,13 @@ const FOLDER: &str = "agent-knowledge";
 const IGNORE_FILE: &str = ".agentignore";
 /// The safety net under the watcher: a rescan, a fresh read of the peer directory, a redial.
 const TICK: Duration = Duration::from_secs(2);
-/// A peer that leaves more than this many bytes of our answers unread is flooding us with
-/// requests; it is disconnected. An honest peer keeps at most 16 chunk requests in flight.
+/// A peer that leaves more than this many bytes of chunk answers unread is flooding us with
+/// requests; it is disconnected. An honest peer keeps at most 16 chunk requests in flight. Index
+/// traffic is not counted: a large index is sent all at once, and is ours to send.
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
+/// Messages decoded from peers and not yet handled. A full queue makes the readers wait, which
+/// pushes back on the peers through QUIC flow control.
+const INPUT_QUEUE: usize = 1024;
 /// A published address dated further ahead than this is ignored: it would pin itself as the
 /// newest entry for its device.
 const MAX_CLOCK_AHEAD_MS: u64 = 60_000;
@@ -56,8 +61,14 @@ pub async fn run(
     let root = std::fs::canonicalize(&root).with_context(|| format!("no folder at {}", root.display()))?;
     let disk = Disk::open(root.clone())?;
     let store = Store::new(&disk.meta_dir())?;
+    // Before anything changes in the folder: one process per folder.
+    let _lock = store.lock()?;
+    disk.clear_staging()?;
     let device = store.device()?;
-    let index = store.load(&device);
+    let ignore = match load_ignore(&disk) {
+        Some(ignore) => ignore,
+        None => bail!("cannot read {IGNORE_FILE}; fix it before syncing, or files it excludes would sync"),
+    };
 
     let (sink, mut mesh_events) = membership::json_sink();
     let network = Network::from_env()?;
@@ -70,6 +81,16 @@ pub async fn run(
         .await
         .map_err(|error| anyhow!("{error}"))?;
     let mesh_id = wait_ready(&mut mesh_events).await?;
+
+    let mut index = store.load(&device)?;
+    // An index is scoped to its mesh: on another mesh, the old mesh's peer announcements must not
+    // be replayed. Our own entries and history stay.
+    if store.mesh()?.as_deref() != Some(mesh_id.as_str()) {
+        index.forget_peers();
+        store.save(&index)?;
+        store.set_mesh(&mesh_id)?;
+    }
+
     let endpoint = net::bind(&network.lookup_opts()).await?;
     emit(
         "ready",
@@ -77,13 +98,13 @@ pub async fn run(
     );
     on_ready(&mesh_id);
 
-    let (inputs, mut input_rx) = mpsc::unbounded_channel();
+    let (inputs, mut input_rx) = mpsc::channel(INPUT_QUEUE);
     let directory = Directory::default();
     spawn_accept_loop(endpoint.clone(), device.clone(), directory.clone(), inputs.clone());
 
     let (_watcher, mut ticks) = watch(&root)?;
     let mut host = Host {
-        engine: Engine::new(FOLDER, index, load_ignore(&disk)),
+        engine: Engine::new(FOLDER, index, ignore),
         disk,
         store,
         device,
@@ -127,7 +148,16 @@ pub async fn run(
     }
     host.dirty = true;
     host.persist();
-    host.links.clear();
+    if !host.dirty {
+        // The last save went through: the next start can trust the index as it is.
+        if let Err(error) = host.store.mark_clean() {
+            eprintln!("cannot mark a clean shutdown: {error}");
+        }
+    }
+    let peers: Vec<DeviceId> = host.links.keys().cloned().collect();
+    for peer in peers {
+        host.drop_link(&peer, "shutting down");
+    }
     host.endpoint.close().await;
     let departed = membership::depart(host.member.node)
         .await
@@ -169,6 +199,10 @@ impl Directory {
             .map(|(device, _)| device.clone())
     }
 
+    fn endpoint_of(&self, device: &DeviceId) -> Option<EndpointId> {
+        self.0.lock().ok()?.get(device).map(|(id, _)| *id)
+    }
+
     fn snapshot(&self) -> BTreeMap<DeviceId, (EndpointId, EndpointAddr)> {
         self.0.lock().map(|map| map.clone()).unwrap_or_default()
     }
@@ -183,11 +217,14 @@ impl Directory {
 /// One live connection: frames for it go to `send`.
 struct LinkHandle {
     generation: u64,
-    send: mpsc::UnboundedSender<Vec<u8>>,
-    /// Bytes handed to `send` and not written to the wire yet.
+    /// Frames, each with the bytes it counts against the unread-answer cap.
+    send: mpsc::UnboundedSender<(Vec<u8>, usize)>,
+    /// Chunk-answer bytes handed to `send` and not written to the wire yet.
     queued: Arc<AtomicUsize>,
     /// The peer's endpoint. A peer that restarts comes back on a new one.
     remote: EndpointId,
+    /// Closing it interrupts the link task, even a write blocked on a peer that stopped reading.
+    connection: Connection,
 }
 
 struct Host {
@@ -198,7 +235,7 @@ struct Host {
     member: Membership,
     endpoint: Endpoint,
     directory: Directory,
-    inputs: mpsc::UnboundedSender<Input>,
+    inputs: mpsc::Sender<Input>,
     links: BTreeMap<DeviceId, LinkHandle>,
     /// Endpoints with a dial in flight. Keyed by endpoint, so a slow dial to a peer's dead
     /// endpoint does not hold back a dial to its new one.
@@ -206,16 +243,19 @@ struct Host {
     next_generation: u64,
     /// The address last merged into the mesh state, so it is only rewritten when it changes.
     published: Value,
-    /// The engine asked for a persist since the last save.
+    /// The index changed since the last successful save.
     dirty: bool,
-    /// Paths with a staging write that failed: their next commit is refused.
+    /// Paths whose staging failed (create or write): their next commit is refused.
     failed_writes: BTreeSet<String>,
 }
 
 impl Host {
     fn scan(&mut self) {
-        let actions = self.engine.set_ignore(load_ignore(&self.disk));
-        self.run(actions);
+        // An unreadable ignore file keeps the rules in force rather than dropping them.
+        if let Some(ignore) = load_ignore(&self.disk) {
+            let actions = self.engine.set_ignore(ignore);
+            self.run(actions);
+        }
         let scan = tokio::task::block_in_place(|| self.disk.scan(self.engine.index()));
         let scan = match scan {
             Ok(scan) => scan,
@@ -227,7 +267,13 @@ impl Host {
         if scan.rehashed > 0 {
             emit("scan", json!({ "walked": scan.walked, "rehashed": scan.rehashed }));
         }
-        let actions = self.engine.local_scan(scan.observed, now_secs());
+        for path in &scan.skipped {
+            emit(
+                "error",
+                json!({ "op": "read", "path": path, "error": "unreadable; left as is" }),
+            );
+        }
+        let actions = self.engine.local_scan(scan.observed, scan.skipped, now_secs());
         self.run(actions);
     }
 
@@ -236,23 +282,17 @@ impl Host {
             Input::Linked { peer, link } => {
                 let remote = link.connection.remote_id();
                 self.dialing.remove(&remote);
-                if self
-                    .directory
-                    .snapshot()
-                    .get(&peer)
-                    .is_some_and(|(current, _)| *current != remote)
-                {
-                    // A slow dial that finished after the peer moved to a new endpoint.
-                    link.connection.close(5u32.into(), b"stale endpoint");
+                if self.directory.endpoint_of(&peer) != Some(remote) {
+                    // The mesh no longer lists this peer at this endpoint (it left, or moved to a
+                    // new endpoint while the handshake ran).
+                    link.connection.close(5u32.into(), b"not current");
                     return;
                 }
-                if self.links.remove(&peer).is_some() {
+                if self.links.contains_key(&peer) {
                     // A new link from a linked device is a reconnect: the old one is dead (its
                     // process crashed and QUIC has not timed it out yet). Only the lower id dials,
                     // so this is not a race between two live links. The new one replaces it.
-                    emit("peer_disconnected", json!({ "peer": peer.as_str() }));
-                    let actions = self.engine.peer_disconnected(&peer);
-                    self.run(actions);
+                    self.drop_link(&peer, "replaced");
                 }
                 let generation = self.next_generation;
                 self.next_generation += 1;
@@ -265,25 +305,23 @@ impl Host {
                         send,
                         queued: queued.clone(),
                         remote,
+                        connection: link.connection.clone(),
                     },
                 );
                 let inputs = self.inputs.clone();
                 let from = peer.clone();
                 tokio::spawn(async move {
-                    let messages = inputs.clone();
                     let reader_peer = from.clone();
-                    let result = net::drive(link, outgoing, queued, move |message| {
-                        let _ = messages.send(Input::Message {
-                            peer: reader_peer.clone(),
-                            generation,
-                            message,
-                        });
+                    let result = net::drive(link, outgoing, queued, inputs.clone(), move |message| Input::Message {
+                        peer: reader_peer.clone(),
+                        generation,
+                        message,
                     })
                     .await;
                     if let Err(error) = result {
                         eprintln!("link to {from} ended: {error:#}");
                     }
-                    let _ = inputs.send(Input::Gone { peer: from, generation });
+                    let _ = inputs.send(Input::Gone { peer: from, generation }).await;
                 });
                 emit("peer_connected", json!({ "peer": peer.as_str() }));
                 let actions = self.engine.peer_connected(peer);
@@ -304,13 +342,21 @@ impl Host {
             }
             Input::Gone { peer, generation } => {
                 if self.links.get(&peer).is_some_and(|link| link.generation == generation) {
-                    self.links.remove(&peer);
-                    emit("peer_disconnected", json!({ "peer": peer.as_str() }));
-                    let actions = self.engine.peer_disconnected(&peer);
-                    self.run(actions);
+                    self.drop_link(&peer, "gone");
                 }
             }
         }
+    }
+
+    /// Close a link and tell the engine the peer is gone.
+    fn drop_link(&mut self, peer: &DeviceId, reason: &str) {
+        let Some(link) = self.links.remove(peer) else {
+            return;
+        };
+        link.connection.close(0u32.into(), reason.as_bytes());
+        emit("peer_disconnected", json!({ "peer": peer.as_str(), "reason": reason }));
+        let actions = self.engine.peer_disconnected(peer);
+        self.run(actions);
     }
 
     /// Carry out the engine's actions, feeding results back until it asks for nothing more.
@@ -328,25 +374,36 @@ impl Host {
         let now = now_secs();
         match action {
             Action::Send { to, message } => {
-                match (self.links.get(&to), encode(&message)) {
-                    (Some(link), Ok(frame)) => {
-                        let queued = link.queued.fetch_add(frame.len(), Ordering::Relaxed) + frame.len();
-                        let _ = link.send.send(frame);
-                        if queued > MAX_QUEUED_BYTES {
-                            eprintln!("disconnecting {to}: {queued} bytes of answers unread");
-                            self.links.remove(&to);
-                            return self.engine.peer_disconnected(&to);
-                        }
+                let answer = matches!(message, Message::ChunkResponse { .. });
+                let frame = match encode(&message) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        eprintln!("cannot encode a message for {to}: {error}");
+                        return vec![];
                     }
-                    (_, Err(error)) => eprintln!("cannot encode a message for {to}: {error}"),
-                    (None, _) => {}
+                };
+                let Some(link) = self.links.get(&to) else {
+                    return vec![];
+                };
+                let charge = if answer { frame.len() } else { 0 };
+                let queued = link.queued.fetch_add(charge, Ordering::Relaxed) + charge;
+                let _ = link.send.send((frame, charge));
+                if queued > MAX_QUEUED_BYTES {
+                    eprintln!("disconnecting {to}: {queued} bytes of answers unread");
+                    if let Some(link) = self.links.remove(&to) {
+                        link.connection.close(6u32.into(), b"flood");
+                    }
+                    emit("peer_disconnected", json!({ "peer": to.as_str(), "reason": "flood" }));
+                    return self.engine.peer_disconnected(&to);
                 }
                 vec![]
             }
             Action::Disconnect { peer, reason } => {
                 eprintln!("disconnecting {peer}: {reason}");
-                // Dropping the sender ends the link task, which reports `Gone`.
-                self.links.remove(&peer);
+                if let Some(link) = self.links.remove(&peer) {
+                    link.connection.close(7u32.into(), reason.as_bytes());
+                }
+                emit("peer_disconnected", json!({ "peer": peer.as_str(), "reason": reason }));
                 self.engine.peer_disconnected(&peer)
             }
             Action::Read(read) => {
@@ -360,6 +417,8 @@ impl Host {
                         "error",
                         json!({ "op": "stage", "path": path, "error": error.to_string() }),
                     );
+                    // The engine's contract: the next commit of this path must fail.
+                    self.failed_writes.insert(path);
                 }
                 vec![]
             }
@@ -369,7 +428,6 @@ impl Host {
                         "error",
                         json!({ "op": "write", "path": path, "error": error.to_string() }),
                     );
-                    // The engine's contract: the next commit of this path must fail.
                     self.failed_writes.insert(path);
                 }
                 vec![]
@@ -383,16 +441,10 @@ impl Host {
             } => {
                 let outcome = if self.failed_writes.remove(&path) {
                     self.disk.unstage(&path);
-                    agent_sync::engine::Outcome::Failed
+                    Outcome::Failed
                 } else {
-                    self.disk.commit(
-                        &path,
-                        &expect,
-                        conflict_copy.as_deref(),
-                        mtime_ns,
-                        executable,
-                        self.known(&path, &expect),
-                    )
+                    self.disk
+                        .commit(&path, &expect, conflict_copy.as_deref(), mtime_ns, executable)
                 };
                 self.engine.done(&path, outcome, now)
             }
@@ -405,7 +457,7 @@ impl Host {
                 self.engine.done(&path, outcome, now)
             }
             Action::Remove { path, expect } => {
-                let outcome = self.disk.remove(&path, &expect, self.known(&path, &expect));
+                let outcome = self.disk.remove(&path, &expect);
                 self.engine.done(&path, outcome, now)
             }
             Action::Unstage { path } => {
@@ -423,27 +475,18 @@ impl Host {
         }
     }
 
-    /// The size and mtime the index holds for the file `expect` names, so the disk can confirm it
-    /// is unchanged without rehashing it.
-    fn known(&self, path: &str, expect: &agent_sync::engine::Expect) -> Option<(u64, i128)> {
-        let agent_sync::engine::Expect::File(root) = expect else {
-            return None;
-        };
-        self.engine
-            .index()
-            .get(path)
-            .filter(|info| !info.deleted && &info.root == root)
-            .map(|info| (info.size, info.mtime_ns))
-    }
-
+    /// Save the index if it changed. It stays dirty until a save goes through, so a failed save
+    /// is retried on the next tick.
     fn persist(&mut self) {
         if !self.dirty {
             return;
         }
-        self.dirty = false;
-        if let Err(error) = self.store.save(self.engine.index()) {
-            eprintln!("cannot save the index: {error}");
-            emit("error", json!({ "op": "persist", "error": error.to_string() }));
+        match self.store.save(self.engine.index()) {
+            Ok(()) => self.dirty = false,
+            Err(error) => {
+                eprintln!("cannot save the index: {error}");
+                emit("error", json!({ "op": "persist", "error": error.to_string() }));
+            }
         }
     }
 
@@ -471,7 +514,8 @@ impl Host {
         }
     }
 
-    /// Read every member's sync entry from the mesh state, and dial the peers we should dial.
+    /// Read every member's sync entry from the mesh state, close links the mesh no longer lists,
+    /// and dial the peers we should dial.
     async fn refresh_directory(&mut self) {
         let Ok(text) = self
             .member
@@ -509,19 +553,23 @@ impl Host {
                 .map(|(device, (_, address))| (device, address))
                 .collect(),
         );
+        // A link is kept only while the mesh lists its peer at its endpoint: a peer that left,
+        // or that came back on a new endpoint, is dropped.
+        let stale: Vec<DeviceId> = self
+            .links
+            .iter()
+            .filter(|(peer, link)| self.directory.endpoint_of(peer) != Some(link.remote))
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        for peer in stale {
+            self.drop_link(&peer, "no longer listed");
+        }
         self.dial_missing();
     }
 
     /// The device with the lower id dials, so two peers do not race two connections.
     fn dial_missing(&mut self) {
         for (peer, (endpoint_id, address)) in self.directory.snapshot() {
-            // A link to an endpoint the peer no longer publishes is to a process that is gone.
-            if self.links.get(&peer).is_some_and(|link| link.remote != endpoint_id) {
-                self.links.remove(&peer);
-                emit("peer_disconnected", json!({ "peer": peer.as_str() }));
-                let actions = self.engine.peer_disconnected(&peer);
-                self.run(actions);
-            }
             if self.device > peer || self.links.contains_key(&peer) || self.dialing.contains(&endpoint_id) {
                 continue;
             }
@@ -530,11 +578,11 @@ impl Host {
             tokio::spawn(async move {
                 match net::dial(&endpoint, address, &me, &peer).await {
                     Ok(link) => {
-                        let _ = inputs.send(Input::Linked { peer, link });
+                        let _ = inputs.send(Input::Linked { peer, link }).await;
                     }
                     Err(error) => {
                         eprintln!("dial {peer} failed: {error:#}");
-                        let _ = inputs.send(Input::DialFailed { endpoint: endpoint_id });
+                        let _ = inputs.send(Input::DialFailed { endpoint: endpoint_id }).await;
                     }
                 }
             });
@@ -542,14 +590,14 @@ impl Host {
     }
 }
 
-fn spawn_accept_loop(endpoint: Endpoint, device: DeviceId, directory: Directory, inputs: mpsc::UnboundedSender<Input>) {
+fn spawn_accept_loop(endpoint: Endpoint, device: DeviceId, directory: Directory, inputs: mpsc::Sender<Input>) {
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let (device, directory, inputs) = (device.clone(), directory.clone(), inputs.clone());
             tokio::spawn(async move {
                 match net::accept(incoming, &device, |endpoint| directory.device_of(endpoint)).await {
                     Ok((peer, link)) => {
-                        let _ = inputs.send(Input::Linked { peer, link });
+                        let _ = inputs.send(Input::Linked { peer, link }).await;
                     }
                     Err(error) => eprintln!("refused a connection: {error:#}"),
                 }
@@ -558,10 +606,17 @@ fn spawn_accept_loop(endpoint: Endpoint, device: DeviceId, directory: Directory,
     });
 }
 
-fn load_ignore(disk: &Disk) -> Ignore {
-    std::fs::read_to_string(disk.root().join(IGNORE_FILE))
-        .map(|text| Ignore::parse(&text))
-        .unwrap_or_default()
+/// The ignore rules: none when the file is absent, `None` when it exists but cannot be read (the
+/// caller keeps the rules it has rather than syncing what they exclude).
+fn load_ignore(disk: &Disk) -> Option<Ignore> {
+    match std::fs::read_to_string(disk.root().join(IGNORE_FILE)) {
+        Ok(text) => Some(Ignore::parse(&text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Ignore::default()),
+        Err(error) => {
+            eprintln!("cannot read {IGNORE_FILE}: {error}; keeping the current rules");
+            None
+        }
+    }
 }
 
 /// Log an engine event to stderr and the event file, under the names the e2e suite reads.

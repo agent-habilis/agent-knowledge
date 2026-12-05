@@ -34,8 +34,9 @@ pub const MAX_FILE_CHUNKS: usize = (MAX_ENTRY_BYTES - 1024 * 1024) / 33;
 /// True if `info` encodes within [`MAX_ENTRY_BYTES`]. Cheap for the common case: an entry whose
 /// size bound is far below the limit is not serialized to find out.
 pub fn entry_fits(info: &FileInfo) -> bool {
-    let actors = info.version.len();
-    let bound = 33 * info.chunks.len() + 128 * actors + info.name.len() + 256;
+    // Each actor: its id, a length prefix and a counter (at most 10 bytes each).
+    let actors: usize = info.version.actors().map(|actor| actor.as_str().len() + 20).sum();
+    let bound = 33 * info.chunks.len() + actors + info.modified_by.as_str().len() + info.name.len() + 256;
     if bound < MAX_ENTRY_BYTES / 2 {
         return true;
     }
@@ -284,6 +285,16 @@ mod tests {
             total += files.len();
         }
         assert_eq!(total, 10_000);
+    }
+
+    #[test]
+    fn entry_fits_counts_the_real_length_of_actor_ids() {
+        let a = dev("a");
+        let mut info = file("x", b"hello", &a);
+        assert!(entry_fits(&info));
+        let long = |c: char| DeviceId::new(c.to_string().repeat(9 * 1024 * 1024)).unwrap();
+        info.version = [(long('p'), 1), (long('q'), 1)].into_iter().collect();
+        assert!(!entry_fits(&info), "two 9 MiB actor ids cannot fit a 16 MiB frame");
     }
 
     #[test]

@@ -334,7 +334,7 @@ impl Sim {
         }
         let observed = self.devices[d].observe();
         let now = self.now_secs;
-        let actions = self.devices[d].engine.local_scan(observed, now);
+        let actions = self.devices[d].engine.local_scan(observed, Vec::new(), now);
         self.run(d, actions);
     }
 
@@ -1097,7 +1097,7 @@ fn a_file_too_large_for_one_entry_is_not_indexed() {
         chunks: vec![Digest([1; 32]); too_many],
         root: Digest([2; 32]),
     };
-    let actions = engine.local_scan(vec![observed], 0);
+    let actions = engine.local_scan(vec![observed], Vec::new(), 0);
     assert!(engine.index().get("huge.bin").is_none());
     assert!(
         actions
