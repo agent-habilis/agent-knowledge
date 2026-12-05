@@ -4,6 +4,7 @@
 //! CLI, agent-share, a browser) feeds it what it observed and carries out what it asks for.
 //! That keeps it deterministic, testable without I/O, and buildable for `wasm32`.
 
+pub mod conflict;
 pub mod model;
 
 pub use model::{Causality, DeviceId, VersionVector};
