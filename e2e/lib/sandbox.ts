@@ -2,7 +2,7 @@
 // AGENT_KNOWLEDGE_E2E marker in its env. That makes the pre-clean and the leftover check exact:
 // they remove the folder and kill the marked processes, and touch nothing else.
 
-import { existsSync, mkdirSync, readdirSync, rmSync, rmdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync } from "node:fs";
 import { join } from "node:path";
 
 export const ROOT = "/tmp/agent-knowledge-e2e";
@@ -15,10 +15,10 @@ export function newRunId(): string {
 
 /** PIDs of live processes whose env carries the e2e marker (any run, or one run). */
 export function markedPids(runId?: string): number[] {
-  // `ps -E` appends the env to the command on macOS; `e` does the same on Linux procps.
-  const args = process.platform === "darwin" ? ["ps", "-E", "-axww", "-o", "pid=,command="] : ["ps", "axeww", "-o", "pid=,command="];
-  const out = Bun.spawnSync(args, { stderr: "ignore" }).stdout.toString();
   const needle = runId ? `${MARKER}=${runId}` : `${MARKER}=`;
+  if (process.platform === "linux") return markedPidsLinux(needle);
+  // `ps -E` appends each process's env to its command on macOS.
+  const out = Bun.spawnSync(["ps", "-E", "-axww", "-o", "pid=,command="], { stderr: "ignore" }).stdout.toString();
   const pids: number[] = [];
   for (const line of out.split("\n")) {
     const match = line.match(/^\s*(\d+)\s+(.*)$/);
@@ -26,6 +26,23 @@ export function markedPids(runId?: string): number[] {
     const [, pid, command] = match;
     if (Number(pid) === process.pid) continue;
     if (command.includes(needle) && command.includes("agent-knowledge")) pids.push(Number(pid));
+  }
+  return pids;
+}
+
+/** Linux: read each process's env from /proc, which `ps` does not print reliably. */
+function markedPidsLinux(needle: string): number[] {
+  const pids: number[] = [];
+  for (const entry of readdirSync("/proc")) {
+    const pid = Number(entry);
+    if (!Number.isInteger(pid) || pid === process.pid) continue;
+    try {
+      const env = readFileSync(`/proc/${pid}/environ`, "latin1").split("\0");
+      const exe = readFileSync(`/proc/${pid}/cmdline`, "latin1");
+      if (exe.includes("agent-knowledge") && env.some((pair) => pair.startsWith(needle))) pids.push(pid);
+    } catch {
+      // Gone, or not ours to read.
+    }
   }
   return pids;
 }

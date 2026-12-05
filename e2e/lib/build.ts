@@ -5,7 +5,23 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export const REPO_ROOT = resolve(import.meta.dir, "..", "..");
-export const BINARY = join(REPO_ROOT, "target", "release", "agent-knowledge");
+
+/**
+ * Where cargo puts this repo's binaries. Asked from cargo itself, so CARGO_TARGET_DIR and
+ * `build.target-dir` are honored and the suite never runs a stale binary from another dir.
+ */
+function targetDir(): string {
+  const out = Bun.spawnSync(["cargo", "metadata", "--format-version", "1", "--no-deps"], {
+    cwd: REPO_ROOT,
+    stderr: "inherit",
+  });
+  if (out.exitCode !== 0) throw new Error("cargo metadata failed");
+  return JSON.parse(out.stdout.toString()).target_directory as string;
+}
+
+export function binaryPath(): string {
+  return join(targetDir(), "release", "agent-knowledge");
+}
 
 export async function build(): Promise<string> {
   console.log(`build · cargo build --release (${REPO_ROOT})`);
@@ -20,6 +36,8 @@ export async function build(): Promise<string> {
 }
 
 export function requireBinary(): string {
-  if (!existsSync(BINARY)) throw new Error(`no binary at ${BINARY}; run without --no-build`);
-  return BINARY;
+  const binary = binaryPath();
+  if (!existsSync(binary)) throw new Error(`no binary at ${binary}; run without --no-build`);
+  console.log(`binary · ${binary}`);
+  return binary;
 }
