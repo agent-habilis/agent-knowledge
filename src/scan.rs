@@ -41,7 +41,10 @@ fn sha256_file(path: &Path) -> io::Result<String> {
 
 fn relative(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
-    let parts: Vec<_> = rel.components().map(|c| c.as_os_str().to_str()).collect::<Option<_>>()?;
+    let parts: Vec<_> = rel
+        .components()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Option<_>>()?;
     Some(parts.join("/"))
 }
 
@@ -49,7 +52,9 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
 pub fn resolve(root: &Path, rel: &str) -> Option<PathBuf> {
     let rel_path = Path::new(rel);
     let safe = !rel.is_empty()
-        && rel_path.components().all(|c| matches!(c, Component::Normal(name) if !name.to_string_lossy().starts_with('.')));
+        && rel_path
+            .components()
+            .all(|c| matches!(c, Component::Normal(name) if !name.to_string_lossy().starts_with('.')));
     safe.then(|| root.join(rel_path))
 }
 

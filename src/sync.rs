@@ -44,16 +44,26 @@ pub async fn run(
         .name(Some(MESH_NAME.to_owned()))
         .lookup(network.lookups.clone())
         .transport(network.transports());
-    let member = membership::join(&options, sink).await.map_err(|error| anyhow!("{error}"))?;
+    let member = membership::join(&options, sink)
+        .await
+        .map_err(|error| anyhow!("{error}"))?;
     let (mesh_id, nick) = wait_ready(&mut events).await?;
-    emit("ready", json!({ "mesh": mesh_id, "peer_id": nick, "root": root.display().to_string() }));
+    emit(
+        "ready",
+        json!({ "mesh": mesh_id, "peer_id": nick, "root": root.display().to_string() }),
+    );
     on_ready(&mesh_id);
 
     let blobs = BlobServer::start(network.lookup_opts(), spool_dir(), None, network.payload_path())
         .await
         .map_err(|error| anyhow!("{error}"))?;
     let (_watcher, mut ticks) = watch(&root)?;
-    let mut folder = Folder { root, member, blobs, known: HashMap::new() };
+    let mut folder = Folder {
+        root,
+        member,
+        blobs,
+        known: HashMap::new(),
+    };
 
     folder.reconcile().await;
     folder.publish_local().await;
@@ -76,7 +86,9 @@ pub async fn run(
         }
     }
     folder.blobs.shutdown().await;
-    let departed = membership::depart(folder.member.node).await.map_err(|error| anyhow!("{error}"));
+    let departed = membership::depart(folder.member.node)
+        .await
+        .map_err(|error| anyhow!("{error}"));
     emit("stopped", json!({}));
     departed
 }
@@ -91,14 +103,20 @@ struct Network {
 impl Network {
     fn from_env() -> Result<Self> {
         let Ok(spec) = std::env::var("AGENT_KNOWLEDGE_LOOKUP") else {
-            return Ok(Self { lookups: vec![Lookup::Mdns, Lookup::Dht, Lookup::Relay] });
+            return Ok(Self {
+                lookups: vec![Lookup::Mdns, Lookup::Dht, Lookup::Relay],
+            });
         };
         if spec.trim() == "loopback" {
             return Ok(Self { lookups: Vec::new() });
         }
         let lookups = spec
             .split(',')
-            .map(|name| name.trim().parse::<Lookup>().map_err(|error| anyhow!("AGENT_KNOWLEDGE_LOOKUP: {error}")))
+            .map(|name| {
+                name.trim()
+                    .parse::<Lookup>()
+                    .map_err(|error| anyhow!("AGENT_KNOWLEDGE_LOOKUP: {error}"))
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self { lookups })
     }
@@ -111,7 +129,12 @@ impl Network {
     /// punch fails find each other through the relay but never link, because the relay is kept
     /// for lookup alone. `Relay` as a transport needs `Relay` as a lookup.
     fn transports(&self) -> Vec<Transport> {
-        let mut transports = vec![Transport::Udp, Transport::WebRtc, Transport::Multihop, Transport::Gossip];
+        let mut transports = vec![
+            Transport::Udp,
+            Transport::WebRtc,
+            Transport::Multihop,
+            Transport::Gossip,
+        ];
         if self.has_relay() {
             transports.push(Transport::Relay);
         }
@@ -119,20 +142,30 @@ impl Network {
     }
 
     fn lookup_opts(&self) -> LookupOpts {
-        let relay = if self.has_relay() { RelayChoice::Pinned } else { RelayChoice::Disabled };
+        let relay = if self.has_relay() {
+            RelayChoice::Pinned
+        } else {
+            RelayChoice::Disabled
+        };
         LookupOpts::new(relay)
             .mdns(self.lookups.contains(&Lookup::Mdns))
             .dht(self.lookups.contains(&Lookup::Dht))
     }
 
     fn payload_path(&self) -> PayloadPath {
-        if self.has_relay() { PayloadPath::RelayAllowed } else { PayloadPath::DirectOnly }
+        if self.has_relay() {
+            PayloadPath::RelayAllowed
+        } else {
+            PayloadPath::DirectOnly
+        }
     }
 }
 
 /// Mirror the membership events a test cares about into the event file.
 fn emit_membership(event: &str) {
-    let Ok(event) = serde_json::from_str::<Value>(event) else { return };
+    let Ok(event) = serde_json::from_str::<Value>(event) else {
+        return;
+    };
     match event["kind"].as_str() {
         Some("joined") => emit("peer_joined", json!({ "nick": event["nick"], "key": event["key"] })),
         Some("left") => emit("peer_left", json!({ "nick": event["nick"], "key": event["key"] })),
@@ -170,11 +203,19 @@ impl Folder {
                 }
                 Err(error) => {
                     eprintln!("publish {path} failed: {error:#}");
-                    emit("error", json!({ "op": "index", "path": path, "error": format!("{error:#}") }));
+                    emit(
+                        "error",
+                        json!({ "op": "index", "path": path, "error": format!("{error:#}") }),
+                    );
                 }
             }
         }
-        let gone: Vec<String> = self.known.keys().filter(|path| !disk.contains_key(*path)).cloned().collect();
+        let gone: Vec<String> = self
+            .known
+            .keys()
+            .filter(|path| !disk.contains_key(*path))
+            .cloned()
+            .collect();
         for path in gone {
             match self.merge(json!({ "files": { &path: null } })).await {
                 Ok(()) => {
@@ -184,7 +225,10 @@ impl Folder {
                 }
                 Err(error) => {
                     eprintln!("delete {path} failed: {error:#}");
-                    emit("error", json!({ "op": "index_delete", "path": path, "error": format!("{error:#}") }));
+                    emit(
+                        "error",
+                        json!({ "op": "index_delete", "path": path, "error": format!("{error:#}") }),
+                    );
                 }
             }
         }
@@ -196,7 +240,8 @@ impl Folder {
             .register(&self.root.join(path), ContentId::new(sha))
             .await
             .map_err(|error| anyhow!("{error}"))?;
-        self.merge(json!({ "files": { path: { "sha256": sha, "ticket": ticket.encode() } } })).await
+        self.merge(json!({ "files": { path: { "sha256": sha, "ticket": ticket.encode() } } }))
+            .await
     }
 
     async fn merge(&self, merge: Value) -> Result<()> {
@@ -208,7 +253,11 @@ impl Folder {
     }
 
     async fn reconcile(&mut self) {
-        let Ok(text) = self.member.request(|reply| Request::Inspect(Inspect::StateJson { reply })).await else {
+        let Ok(text) = self
+            .member
+            .request(|reply| Request::Inspect(Inspect::StateJson { reply }))
+            .await
+        else {
             return;
         };
         if let Ok(document) = serde_json::from_str::<Value>(&text) {
@@ -235,14 +284,24 @@ impl Folder {
                 }
                 Err(error) => {
                     eprintln!("download {path} failed: {error:#}");
-                    emit("error", json!({ "op": "download", "path": path, "error": format!("{error:#}") }));
+                    emit(
+                        "error",
+                        json!({ "op": "download", "path": path, "error": format!("{error:#}") }),
+                    );
                 }
             }
         }
-        let gone: Vec<String> = self.known.keys().filter(|path| !files.contains_key(*path)).cloned().collect();
+        let gone: Vec<String> = self
+            .known
+            .keys()
+            .filter(|path| !files.contains_key(*path))
+            .cloned()
+            .collect();
         for path in gone {
             let synced = self.known.remove(&path);
-            let Some(local) = resolve(&self.root, &path) else { continue };
+            let Some(local) = resolve(&self.root, &path) else {
+                continue;
+            };
             // Keep a local edit that no peer has seen yet; the next tick publishes it again.
             if file_sha(&local).is_some() && file_sha(&local) == synced {
                 let _ = std::fs::remove_file(&local);
@@ -292,7 +351,10 @@ async fn wait_ready(events: &mut mpsc::UnboundedReceiver<String>) -> Result<(Str
     while let Some(event) = events.recv().await {
         let event: Value = serde_json::from_str(&event)?;
         if event["kind"] == "ready" {
-            let mesh = event["mesh"].as_str().map(str::to_owned).context("ready event without a mesh id")?;
+            let mesh = event["mesh"]
+                .as_str()
+                .map(str::to_owned)
+                .context("ready event without a mesh id")?;
             return Ok((mesh, event["nick"].as_str().unwrap_or_default().to_owned()));
         }
     }
@@ -300,9 +362,8 @@ async fn wait_ready(events: &mut mpsc::UnboundedReceiver<String>) -> Result<(Str
 }
 
 fn is_remote_state_change(event: &str) -> bool {
-    serde_json::from_str::<Value>(event).is_ok_and(|event| {
-        event["kind"] == "state_changed" && event["channel"] == "state" && event["is_self"] == false
-    })
+    serde_json::from_str::<Value>(event)
+        .is_ok_and(|event| event["kind"] == "state_changed" && event["channel"] == "state" && event["is_self"] == false)
 }
 
 fn spool_dir() -> PathBuf {
