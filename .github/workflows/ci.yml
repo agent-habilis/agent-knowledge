@@ -66,10 +66,9 @@ jobs:
         working-directory: e2e
         run: bun run check
 
-      # `baseline` until the new sync engine lands; then the whole suite (`all`).
       - name: Run
         working-directory: e2e
-        run: bun run.ts baseline
+        run: bun run.ts all
 
       - name: Upload failure logs
         if: failure()
