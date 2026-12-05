@@ -39,7 +39,8 @@ fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(sha256_bytes(&std::fs::read(path)?))
 }
 
-fn relative(root: &Path, path: &Path) -> Option<String> {
+/// `path` relative to `root`, with `/` between its parts, or `None` if it is not under `root` or is not UTF-8.
+pub(crate) fn relative(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let parts: Vec<_> = rel.components().map(|c| c.as_os_str().to_str()).collect::<Option<_>>()?;
     Some(parts.join("/"))

@@ -1,3 +1,4 @@
+pub mod lint;
 pub mod memory;
 pub mod plug;
 pub mod scan;
