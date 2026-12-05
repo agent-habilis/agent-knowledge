@@ -1194,3 +1194,63 @@ fn a_merge_too_large_to_send_keeps_the_local_entry() {
         "the local entry is kept"
     );
 }
+
+#[test]
+fn an_entry_ignored_then_allowed_is_pulled_without_a_resync() {
+    let (a, b) = (DeviceId::new("a").unwrap(), DeviceId::new("b").unwrap());
+    let entry = |name: &str, sequence| {
+        let map = ChunkMap::build(name.as_bytes());
+        agent_sync::file::FileInfo {
+            name: name.into(),
+            kind: FileKind::File,
+            size: map.size(),
+            mtime_ns: 1,
+            executable: false,
+            deleted: false,
+            version: agent_sync::model::VersionVector::new().bumped(&a),
+            modified_by: a.clone(),
+            sequence,
+            chunks: map.leaves().iter().copied().map(Digest::from).collect(),
+            root: map.root().into(),
+        }
+    };
+    let mut engine = Engine::new(FOLDER, Index::new(b, 1), Ignore::parse("x.md\n"));
+    engine.peer_connected(a.clone());
+    let hello = Message::Hello {
+        protocol: agent_sync::protocol::PROTOCOL_VERSION,
+        device: a.clone(),
+        folder: FOLDER.into(),
+        epoch: 9,
+        resume_after: 0,
+        resume_epoch: 0,
+    };
+    engine.message(&a, hello, 0);
+    let files = vec![entry("x.md", 1), entry("y.md", 2)];
+    let actions = engine.message(
+        &a,
+        Message::Index {
+            files,
+            full: true,
+            last: true,
+        },
+        0,
+    );
+    let staged = |actions: &[Action], name: &str| {
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Stage { path, .. } if path == name))
+    };
+    assert!(staged(&actions, "y.md") && !staged(&actions, "x.md"));
+    assert_eq!(
+        engine.index().peer(&a).unwrap().max_sequence,
+        2,
+        "the cursor moved past x.md"
+    );
+
+    // The rule goes away: x.md is pulled from what was recorded, with no new index from a.
+    let actions = engine.set_ignore(Ignore::default());
+    assert!(
+        staged(&actions, "x.md"),
+        "x.md is pulled once no longer ignored: {actions:?}"
+    );
+}

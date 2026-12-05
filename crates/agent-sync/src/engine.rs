@@ -303,6 +303,14 @@ impl Engine {
         for name in ignored {
             self.cancel_pull(&name, &mut out);
         }
+        // A path the old rules ignored may be wanted now: everything peers announced is recorded,
+        // so look at all of it again.
+        let every: BTreeSet<String> = self
+            .index
+            .peers()
+            .flat_map(|(_, known)| known.files.keys().cloned())
+            .collect();
+        self.replan(every, 0, &mut out);
         out
     }
 
@@ -677,6 +685,15 @@ impl Engine {
                 }));
                 continue;
             }
+            // An ignored entry is still recorded, only never applied (`decide` skips it): the
+            // peer's cursor moves past it, so dropping it here would lose it for good if the rules
+            // later let it through.
+            if self.ignore.is_ignored(&info.name, info.kind == FileKind::Dir) {
+                out.push(Action::Event(Event::Refused {
+                    path: info.name.clone(),
+                    reason: "ignored".into(),
+                }));
+            }
             accepted.push(info);
         }
         let names: Vec<String> = accepted.iter().map(|info| info.name.clone()).collect();
@@ -696,9 +713,6 @@ impl Engine {
     fn refusal(&self, info: &FileInfo) -> Option<String> {
         if !is_safe_path(&info.name) {
             return Some("unsafe path".into());
-        }
-        if self.ignore.is_ignored(&info.name, info.kind == FileKind::Dir) {
-            return Some("ignored".into());
         }
         if info.chunks.len() > protocol::MAX_FILE_CHUNKS || !protocol::entry_fits(info) {
             return Some("too large for one entry".into());
