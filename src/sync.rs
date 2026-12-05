@@ -1,33 +1,42 @@
 //! Two-way live sync of one folder with every other member of a mesh.
 //!
-//! The mesh `state` document is the file list. Each member writes its own slice,
-//! `{"<author key>": {"files": {"<rel/path>": {"sha256", "ticket", "at"}}}}`, and a delete is a
-//! tombstone `{"deleted": true, "at"}`. A reader takes the newest entry per path across slices.
-//! File bytes do not fit in a gossip frame, so each entry holds a blob ticket that a peer redeems
-//! against the author's blob server.
+//! The mesh does discovery and trust: members find each other through it, and each publishes its
+//! sync device id and endpoint address in its own slice of the state document. The files move
+//! over the `agent-sync` protocol on a separate iroh endpoint (see `host::net`): index exchange
+//! with version vectors and tombstones, then content-addressed chunks. One task owns the engine
+//! and carries out what it asks for with the disk adapter.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use agent_sync::engine::{Action, Engine, Event};
+use agent_sync::ignore::Ignore;
+use agent_sync::model::DeviceId;
+use agent_sync::protocol::{Message, encode};
 use anyhow::{Context, Result, anyhow, bail};
+use habilis_network::iroh::{Endpoint, EndpointAddr, EndpointId};
 use habilis_network::membership::{self, Inspect, JoinOptions, Membership, Messaging, Request};
-use habilis_network::net::direct::PayloadPath;
-use habilis_network::ops::blob::{self, BlobServer, BlobTicket, ContentId};
 use habilis_network::protocol::{Lookup, LookupOpts, RelayChoice, Transport};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::events::emit;
-use crate::scan::{self, resolve, sha256_bytes};
+use crate::host::disk::Disk;
+use crate::host::net::{self, Link};
+use crate::host::store::Store;
 use crate::watch::watch;
 
 const MESH_NAME: &str = "agent-knowledge";
-/// A safety net for a `state_changed` event that never fires, for example after a backfill.
-const RECONCILE_EVERY: Duration = Duration::from_secs(2);
-const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Every folder shared over one mesh is the same folder.
+const FOLDER: &str = "agent-knowledge";
+const IGNORE_FILE: &str = ".agentignore";
+/// The safety net under the watcher: a rescan, a fresh read of the peer directory, a redial.
+const TICK: Duration = Duration::from_secs(2);
+/// Persisting the index is debounced to this.
+const PERSIST_EVERY: Duration = Duration::from_secs(1);
 
 /// Sync `root` until `shutdown` resolves. With `mesh` `None`, create a new mesh; else join it.
 /// `on_ready` gets the mesh id, which is the hash that `mount` takes.
@@ -38,7 +47,12 @@ pub async fn run(
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let root = std::fs::canonicalize(&root).with_context(|| format!("no folder at {}", root.display()))?;
-    let (sink, mut events) = membership::json_sink();
+    let disk = Disk::open(root.clone())?;
+    let store = Store::new(&disk.meta_dir())?;
+    let device = store.device()?;
+    let index = store.load(&device);
+
+    let (sink, mut mesh_events) = membership::json_sink();
     let network = Network::from_env()?;
     let options = JoinOptions::default()
         .mesh(mesh)
@@ -48,55 +62,497 @@ pub async fn run(
     let member = membership::join(&options, sink)
         .await
         .map_err(|error| anyhow!("{error}"))?;
-    let (mesh_id, nick) = wait_ready(&mut events).await?;
+    let mesh_id = wait_ready(&mut mesh_events).await?;
+    let endpoint = net::bind(&network.lookup_opts()).await?;
     emit(
         "ready",
-        json!({ "mesh": mesh_id, "peer_id": nick, "root": root.display().to_string() }),
+        json!({ "mesh": mesh_id, "peer_id": device.as_str(), "root": root.display().to_string() }),
     );
     on_ready(&mesh_id);
 
-    let blobs = BlobServer::start(network.lookup_opts(), spool_dir(), None, network.payload_path())
-        .await
-        .map_err(|error| anyhow!("{error}"))?;
+    let (inputs, mut input_rx) = mpsc::unbounded_channel();
+    let directory = Directory::default();
+    spawn_accept_loop(endpoint.clone(), device.clone(), directory.clone(), inputs.clone());
+
     let (_watcher, mut ticks) = watch(&root)?;
-    let mut folder = Folder {
-        root,
+    let mut host = Host {
+        engine: Engine::new(FOLDER, index, load_ignore(&disk)),
+        disk,
+        store,
+        device,
         member,
-        blobs,
-        known: HashMap::new(),
+        endpoint,
+        directory,
+        inputs,
+        links: BTreeMap::new(),
+        dialing: BTreeSet::new(),
+        next_generation: 0,
+        published: Value::Null,
+        dirty: false,
     };
 
-    folder.reconcile().await;
-    folder.publish_local().await;
+    host.publish_address().await;
+    host.refresh_directory().await;
+    host.scan();
 
-    let mut every = tokio::time::interval(RECONCILE_EVERY);
+    let mut tick = tokio::time::interval(TICK);
+    let mut persist = tokio::time::interval(PERSIST_EVERY);
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             () = &mut shutdown => break,
-            Some(event) = events.recv() => {
+            Some(()) = ticks.recv() => host.scan(),
+            Some(input) = input_rx.recv() => host.input(input),
+            Some(event) = mesh_events.recv() => {
                 emit_membership(&event);
-                // Not the event's own document: events queue up while a download runs, and an
-                // older snapshot that lacks a path would delete a file that a newer one has.
                 if is_remote_state_change(&event) {
-                    folder.reconcile().await;
+                    host.refresh_directory().await;
                 }
             }
-            Some(()) = ticks.recv() => folder.publish_local().await,
-            _ = every.tick() => {
-                // A rescan on the timer catches what the watcher missed (Linux inotify drops
-                // events under load) and retries a write the mesh refused (rate limit).
-                folder.publish_local().await;
-                folder.reconcile().await;
+            _ = tick.tick() => {
+                host.scan();
+                host.publish_address().await;
+                host.refresh_directory().await;
             }
+            _ = persist.tick() => host.persist(),
         }
     }
-    folder.blobs.shutdown().await;
-    let departed = membership::depart(folder.member.node)
+    host.dirty = true;
+    host.persist();
+    host.links.clear();
+    host.endpoint.close().await;
+    let departed = membership::depart(host.member.node)
         .await
         .map_err(|error| anyhow!("{error}"));
     emit("stopped", json!({}));
     departed
+}
+
+/// What the network tasks tell the engine task.
+enum Input {
+    Linked {
+        peer: DeviceId,
+        link: Link,
+    },
+    DialFailed {
+        peer: DeviceId,
+    },
+    Message {
+        peer: DeviceId,
+        generation: u64,
+        message: Message,
+    },
+    Gone {
+        peer: DeviceId,
+        generation: u64,
+    },
+}
+
+/// The peers the mesh state lists: their sync device and endpoint address. Shared with the accept
+/// loop, which admits only endpoints listed here.
+#[derive(Clone, Default)]
+struct Directory(Arc<Mutex<BTreeMap<DeviceId, (EndpointId, EndpointAddr)>>>);
+
+impl Directory {
+    fn device_of(&self, endpoint: EndpointId) -> Option<DeviceId> {
+        let map = self.0.lock().ok()?;
+        map.iter()
+            .find(|(_, (id, _))| *id == endpoint)
+            .map(|(device, _)| device.clone())
+    }
+
+    fn snapshot(&self) -> BTreeMap<DeviceId, (EndpointId, EndpointAddr)> {
+        self.0.lock().map(|map| map.clone()).unwrap_or_default()
+    }
+
+    fn replace(&self, entries: BTreeMap<DeviceId, (EndpointId, EndpointAddr)>) {
+        if let Ok(mut map) = self.0.lock() {
+            *map = entries;
+        }
+    }
+}
+
+/// One live connection: frames for it go to `send`.
+struct LinkHandle {
+    generation: u64,
+    send: mpsc::UnboundedSender<Vec<u8>>,
+    /// The peer's endpoint. A peer that restarts comes back on a new one.
+    remote: EndpointId,
+}
+
+struct Host {
+    engine: Engine,
+    disk: Disk,
+    store: Store,
+    device: DeviceId,
+    member: Membership,
+    endpoint: Endpoint,
+    directory: Directory,
+    inputs: mpsc::UnboundedSender<Input>,
+    links: BTreeMap<DeviceId, LinkHandle>,
+    dialing: BTreeSet<DeviceId>,
+    next_generation: u64,
+    /// The address last merged into the mesh state, so it is only rewritten when it changes.
+    published: Value,
+    /// The engine asked for a persist since the last save.
+    dirty: bool,
+}
+
+impl Host {
+    fn scan(&mut self) {
+        self.engine.set_ignore(load_ignore(&self.disk));
+        let scan = tokio::task::block_in_place(|| self.disk.scan(self.engine.index()));
+        let scan = match scan {
+            Ok(scan) => scan,
+            Err(error) => {
+                eprintln!("scan failed: {error}");
+                return emit("error", json!({ "op": "scan", "error": error.to_string() }));
+            }
+        };
+        if scan.rehashed > 0 {
+            emit("scan", json!({ "walked": scan.walked, "rehashed": scan.rehashed }));
+        }
+        let actions = self.engine.local_scan(scan.observed, now_secs());
+        self.run(actions);
+    }
+
+    fn input(&mut self, input: Input) {
+        match input {
+            Input::Linked { peer, link } => {
+                self.dialing.remove(&peer);
+                if self.links.remove(&peer).is_some() {
+                    // A new link from a linked device is a reconnect: the old one is dead (its
+                    // process crashed and QUIC has not timed it out yet). Only the lower id dials,
+                    // so this is not a race between two live links. The new one replaces it.
+                    emit("peer_disconnected", json!({ "peer": peer.as_str() }));
+                    let actions = self.engine.peer_disconnected(&peer);
+                    self.run(actions);
+                }
+                let generation = self.next_generation;
+                self.next_generation += 1;
+                let (send, outgoing) = mpsc::unbounded_channel();
+                let remote = link.connection.remote_id();
+                self.links.insert(
+                    peer.clone(),
+                    LinkHandle {
+                        generation,
+                        send,
+                        remote,
+                    },
+                );
+                let inputs = self.inputs.clone();
+                let from = peer.clone();
+                tokio::spawn(async move {
+                    let messages = inputs.clone();
+                    let reader_peer = from.clone();
+                    let result = net::drive(link, outgoing, move |message| {
+                        let _ = messages.send(Input::Message {
+                            peer: reader_peer.clone(),
+                            generation,
+                            message,
+                        });
+                    })
+                    .await;
+                    if let Err(error) = result {
+                        eprintln!("link to {from} ended: {error:#}");
+                    }
+                    let _ = inputs.send(Input::Gone { peer: from, generation });
+                });
+                emit("peer_connected", json!({ "peer": peer.as_str() }));
+                let actions = self.engine.peer_connected(peer);
+                self.run(actions);
+            }
+            Input::DialFailed { peer } => {
+                self.dialing.remove(&peer);
+            }
+            Input::Message {
+                peer,
+                generation,
+                message,
+            } => {
+                if self.links.get(&peer).is_some_and(|link| link.generation == generation) {
+                    let actions = self.engine.message(&peer, message, now_secs());
+                    self.run(actions);
+                }
+            }
+            Input::Gone { peer, generation } => {
+                if self.links.get(&peer).is_some_and(|link| link.generation == generation) {
+                    self.links.remove(&peer);
+                    emit("peer_disconnected", json!({ "peer": peer.as_str() }));
+                    let actions = self.engine.peer_disconnected(&peer);
+                    self.run(actions);
+                }
+            }
+        }
+    }
+
+    /// Carry out the engine's actions, feeding results back until it asks for nothing more.
+    fn run(&mut self, actions: Vec<Action>) {
+        let mut queue: VecDeque<Action> = actions.into();
+        while let Some(action) = queue.pop_front() {
+            queue.extend(self.act(action));
+        }
+    }
+
+    fn act(&mut self, action: Action) -> Vec<Action> {
+        let now = now_secs();
+        match action {
+            Action::Send { to, message } => {
+                match (self.links.get(&to), encode(&message)) {
+                    (Some(link), Ok(frame)) => {
+                        let _ = link.send.send(frame);
+                    }
+                    (_, Err(error)) => eprintln!("cannot encode a message for {to}: {error}"),
+                    (None, _) => {}
+                }
+                vec![]
+            }
+            Action::Disconnect { peer, reason } => {
+                eprintln!("disconnecting {peer}: {reason}");
+                // Dropping the sender ends the link task, which reports `Gone`.
+                self.links.remove(&peer);
+                self.engine.peer_disconnected(&peer)
+            }
+            Action::Read(read) => {
+                let data = self.disk.read_chunk(&read.path, read.offset, read.len);
+                self.engine.chunk_read(read, data)
+            }
+            Action::Stage { path, size } => {
+                if let Err(error) = self.disk.stage(&path, size) {
+                    emit(
+                        "error",
+                        json!({ "op": "stage", "path": path, "error": error.to_string() }),
+                    );
+                }
+                vec![]
+            }
+            Action::Write { path, offset, data } => {
+                if let Err(error) = self.disk.write(&path, offset, &data) {
+                    emit(
+                        "error",
+                        json!({ "op": "write", "path": path, "error": error.to_string() }),
+                    );
+                }
+                vec![]
+            }
+            Action::Commit {
+                path,
+                expect,
+                conflict_copy,
+                mtime_ns,
+                executable,
+            } => {
+                let outcome = self
+                    .disk
+                    .commit(&path, &expect, conflict_copy.as_deref(), mtime_ns, executable);
+                self.engine.done(&path, outcome, now)
+            }
+            Action::MakeDir { path, expect } => {
+                let outcome = self.disk.make_dir(&path, &expect);
+                self.engine.done(&path, outcome, now)
+            }
+            Action::Remove { path, expect } => {
+                let outcome = self.disk.remove(&path, &expect);
+                self.engine.done(&path, outcome, now)
+            }
+            Action::Unstage { path } => {
+                self.disk.unstage(&path);
+                vec![]
+            }
+            Action::Persist => {
+                self.dirty = true;
+                vec![]
+            }
+            Action::Event(event) => {
+                report(&event);
+                vec![]
+            }
+        }
+    }
+
+    fn persist(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        if let Err(error) = self.store.save(self.engine.index()) {
+            eprintln!("cannot save the index: {error}");
+            emit("error", json!({ "op": "persist", "error": error.to_string() }));
+        }
+    }
+
+    /// Merge this device's id and endpoint address into our slice of the mesh state, when it
+    /// changed since the last merge.
+    async fn publish_address(&mut self) {
+        let entry = json!({ "device": self.device.as_str(), "addr": net::address_json(&self.endpoint) });
+        if entry == self.published {
+            return;
+        }
+        // `at` orders entries for one device across slices: a restarted process writes a new
+        // slice, and the old process's slice (with a dead address) can linger.
+        let mut stamped = entry.clone();
+        stamped["at"] = json!(now_millis());
+        let merge = json!({ "sync": stamped });
+        let sent = self
+            .member
+            .request(|reply| Request::Messaging(Messaging::StateMerge { merge, reply }))
+            .await;
+        match sent {
+            Ok(Ok(())) => self.published = entry,
+            // A refused write (rate limit) is retried on the next tick.
+            Ok(Err(error)) => eprintln!("cannot publish the sync address: {error}"),
+            Err(error) => eprintln!("cannot publish the sync address: {error}"),
+        }
+    }
+
+    /// Read every member's sync entry from the mesh state, and dial the peers we should dial.
+    async fn refresh_directory(&mut self) {
+        let Ok(text) = self
+            .member
+            .request(|reply| Request::Inspect(Inspect::StateJson { reply }))
+            .await
+        else {
+            return;
+        };
+        let Ok(document) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        // The newest entry per device wins.
+        let mut newest: BTreeMap<DeviceId, (u64, (EndpointId, EndpointAddr))> = BTreeMap::new();
+        for slice in document.as_object().into_iter().flat_map(|slices| slices.values()) {
+            let sync = &slice["sync"];
+            let Some(device) = sync["device"].as_str().and_then(DeviceId::new) else {
+                continue;
+            };
+            if device == self.device {
+                continue;
+            }
+            let at = sync["at"].as_u64().unwrap_or(0);
+            if let Some(address) = net::address_from_json(&sync["addr"])
+                && newest.get(&device).is_none_or(|(best, _)| at > *best)
+            {
+                newest.insert(device, (at, address));
+            }
+        }
+        self.directory.replace(
+            newest
+                .into_iter()
+                .map(|(device, (_, address))| (device, address))
+                .collect(),
+        );
+        self.dial_missing();
+    }
+
+    /// The device with the lower id dials, so two peers do not race two connections.
+    fn dial_missing(&mut self) {
+        for (peer, (endpoint_id, address)) in self.directory.snapshot() {
+            // A link to an endpoint the peer no longer publishes is to a process that is gone.
+            if self.links.get(&peer).is_some_and(|link| link.remote != endpoint_id) {
+                self.links.remove(&peer);
+                emit("peer_disconnected", json!({ "peer": peer.as_str() }));
+                let actions = self.engine.peer_disconnected(&peer);
+                self.run(actions);
+            }
+            if self.device > peer || self.links.contains_key(&peer) || self.dialing.contains(&peer) {
+                continue;
+            }
+            self.dialing.insert(peer.clone());
+            let (endpoint, me, inputs) = (self.endpoint.clone(), self.device.clone(), self.inputs.clone());
+            tokio::spawn(async move {
+                match net::dial(&endpoint, address, &me, &peer).await {
+                    Ok(link) => {
+                        let _ = inputs.send(Input::Linked { peer, link });
+                    }
+                    Err(error) => {
+                        eprintln!("dial {peer} failed: {error:#}");
+                        let _ = inputs.send(Input::DialFailed { peer });
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn spawn_accept_loop(endpoint: Endpoint, device: DeviceId, directory: Directory, inputs: mpsc::UnboundedSender<Input>) {
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let (device, directory, inputs) = (device.clone(), directory.clone(), inputs.clone());
+            tokio::spawn(async move {
+                match net::accept(incoming, &device, |endpoint| directory.device_of(endpoint)).await {
+                    Ok((peer, link)) => {
+                        let _ = inputs.send(Input::Linked { peer, link });
+                    }
+                    Err(error) => eprintln!("refused a connection: {error:#}"),
+                }
+            });
+        }
+    });
+}
+
+fn load_ignore(disk: &Disk) -> Ignore {
+    std::fs::read_to_string(disk.root().join(IGNORE_FILE))
+        .map(|text| Ignore::parse(&text))
+        .unwrap_or_default()
+}
+
+/// Log an engine event to stderr and the event file, under the names the e2e suite reads.
+fn report(event: &Event) {
+    let (name, fields) = match event {
+        Event::Indexed {
+            path,
+            deleted,
+            sequence,
+        } => {
+            eprintln!("↑ {}{path}", if *deleted { "deleted " } else { "" });
+            ("indexed", json!({ "path": path, "deleted": deleted, "seq": sequence }))
+        }
+        Event::IndexSent { to, count, full } => {
+            ("index_sent", json!({ "to": to.as_str(), "count": count, "full": full }))
+        }
+        Event::ChunkFetched { path, hash, from } => (
+            "chunk_fetched",
+            json!({ "path": path, "hash": hash.to_hex(), "from": from.as_str() }),
+        ),
+        Event::ChunkReused { path, count } => ("chunk_reused", json!({ "path": path, "count": count })),
+        Event::Conflict { path, copy, winner } => {
+            eprintln!("conflict on {path}: {winner} wins, copy {copy:?}");
+            (
+                "conflict",
+                json!({ "path": path, "copy": copy, "winner": winner.as_str() }),
+            )
+        }
+        Event::Committed { path } => {
+            eprintln!("↓ {path}");
+            ("committed", json!({ "path": path }))
+        }
+        Event::Removed { path } => {
+            eprintln!("↓ deleted {path}");
+            ("removed", json!({ "path": path }))
+        }
+        Event::Refused { path, reason } => {
+            eprintln!("refused {path:?}: {reason}");
+            ("refused", json!({ "path": path, "reason": reason }))
+        }
+        Event::Error { op, path, error } => {
+            eprintln!("{op} {path:?} failed: {error}");
+            ("error", json!({ "op": op, "path": path, "error": error }))
+        }
+    };
+    emit(name, fields);
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 /// Which lookups and transports the mesh uses. `AGENT_KNOWLEDGE_LOOKUP` overrides the public
@@ -157,14 +613,6 @@ impl Network {
             .mdns(self.lookups.contains(&Lookup::Mdns))
             .dht(self.lookups.contains(&Lookup::Dht))
     }
-
-    fn payload_path(&self) -> PayloadPath {
-        if self.has_relay() {
-            PayloadPath::RelayAllowed
-        } else {
-            PayloadPath::DirectOnly
-        }
-    }
 }
 
 /// Mirror the membership events a test cares about into the event file.
@@ -179,229 +627,14 @@ fn emit_membership(event: &str) {
     }
 }
 
-struct Folder {
-    root: PathBuf,
-    member: Membership,
-    blobs: BlobServer,
-    /// The sha256 of each path as both the disk and the document last agreed on it.
-    /// A watcher tick or a document entry that matches it is our own echo, and is skipped.
-    known: HashMap<String, String>,
-}
-
-impl Folder {
-    async fn publish_local(&mut self) {
-        let disk = match scan::scan(&self.root) {
-            Ok(disk) => disk,
-            Err(error) => {
-                eprintln!("scan failed: {error}");
-                return emit("error", json!({ "op": "scan", "error": error.to_string() }));
-            }
-        };
-        for (path, sha) in &disk {
-            if self.known.get(path) == Some(sha) {
-                continue;
-            }
-            match self.publish(path, sha).await {
-                Ok(()) => {
-                    eprintln!("↑ {path}");
-                    emit("indexed", json!({ "path": path, "deleted": false, "sha256": sha }));
-                    self.known.insert(path.clone(), sha.clone());
-                }
-                Err(error) => {
-                    eprintln!("publish {path} failed: {error:#}");
-                    emit(
-                        "error",
-                        json!({ "op": "index", "path": path, "error": format!("{error:#}") }),
-                    );
-                }
-            }
-        }
-        let gone: Vec<String> = self
-            .known
-            .keys()
-            .filter(|path| !disk.contains_key(*path))
-            .cloned()
-            .collect();
-        for path in gone {
-            // A tombstone, not a null: each member writes only its own slice of the document, so
-            // a delete must outrank the other members' older entries for the path.
-            match self
-                .merge(json!({ "files": { &path: { "deleted": true, "at": now_ms() } } }))
-                .await
-            {
-                Ok(()) => {
-                    eprintln!("↑ deleted {path}");
-                    emit("indexed", json!({ "path": path, "deleted": true }));
-                    self.known.remove(&path);
-                }
-                Err(error) => {
-                    eprintln!("delete {path} failed: {error:#}");
-                    emit(
-                        "error",
-                        json!({ "op": "index_delete", "path": path, "error": format!("{error:#}") }),
-                    );
-                }
-            }
-        }
-    }
-
-    async fn publish(&self, path: &str, sha: &str) -> Result<()> {
-        let ticket = self
-            .blobs
-            .register(&self.root.join(path), ContentId::new(sha))
-            .await
-            .map_err(|error| anyhow!("{error}"))?;
-        let entry = json!({ "sha256": sha, "ticket": ticket.encode(), "at": now_ms() });
-        self.merge(json!({ "files": { path: entry } })).await
-    }
-
-    async fn merge(&self, merge: Value) -> Result<()> {
-        self.member
-            .request(|reply| Request::Messaging(Messaging::StateMerge { merge, reply }))
-            .await
-            .map_err(|error| anyhow!("{error}"))?
-            .map_err(|error| anyhow!("{error}"))
-    }
-
-    async fn reconcile(&mut self) {
-        let Ok(text) = self
-            .member
-            .request(|reply| Request::Inspect(Inspect::StateJson { reply }))
-            .await
-        else {
-            return;
-        };
-        if let Ok(document) = serde_json::from_str::<Value>(&text) {
-            self.apply(&document).await;
-        }
-    }
-
-    /// Make the disk match the document, for every path the document or `known` names.
-    async fn apply(&mut self, document: &Value) {
-        let view = newest_entries(document);
-        for (path, entry) in &view {
-            let (Some(sha), Some(ticket)) = (entry["sha256"].as_str(), entry["ticket"].as_str()) else {
-                continue;
-            };
-            if self.known.get(path).map(String::as_str) == Some(sha) {
-                continue;
-            }
-            match self.download(path, sha, ticket).await {
-                Ok(()) => {
-                    eprintln!("↓ {path}");
-                    emit("committed", json!({ "path": path, "sha256": sha }));
-                    self.known.insert(path.clone(), sha.to_owned());
-                }
-                Err(error) => {
-                    eprintln!("download {path} failed: {error:#}");
-                    emit(
-                        "error",
-                        json!({ "op": "download", "path": path, "error": format!("{error:#}") }),
-                    );
-                }
-            }
-        }
-        let gone: Vec<String> = self
-            .known
-            .keys()
-            // Only a tombstone deletes. A path no slice names yet is one we published that the
-            // document we read has not merged: lag, not a delete.
-            .filter(|path| view.get(*path).is_some_and(|entry| entry["deleted"] == true))
-            .cloned()
-            .collect();
-        for path in gone {
-            let synced = self.known.remove(&path);
-            let Some(local) = resolve(&self.root, &path) else {
-                continue;
-            };
-            // Keep a local edit that no peer has seen yet; the next tick publishes it again.
-            if file_sha(&local).is_some() && file_sha(&local) == synced {
-                let _ = std::fs::remove_file(&local);
-                eprintln!("↓ deleted {path}");
-                emit("removed", json!({ "path": path }));
-            }
-        }
-    }
-
-    async fn download(&self, path: &str, sha: &str, ticket: &str) -> Result<()> {
-        let local = resolve(&self.root, path).with_context(|| format!("unsafe path {path:?}"))?;
-        if file_sha(&local).as_deref() == Some(sha) {
-            return Ok(());
-        }
-        let ticket = BlobTicket::decode(ticket).map_err(|error| anyhow!("{error}"))?;
-        let mut bytes = Vec::new();
-        tokio::time::timeout(FETCH_TIMEOUT, blob::fetch(&ticket, &mut bytes, None))
-            .await
-            .context("fetch timed out")?
-            .map_err(|error| anyhow!("{error}"))?;
-        if sha256_bytes(&bytes) != sha {
-            bail!("content does not match its sha256");
-        }
-        if let Some(parent) = local.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        write_atomic(&local, &bytes).await
-    }
-}
-
-/// The newest entry for each path across every member's slice of the document.
-///
-/// The state document is keyed by author: `{"<author key>": {"files": {"<path>": entry}}}`, and
-/// a member writes only its own slice. An entry is `{sha256, ticket, at}` or a tombstone
-/// `{deleted: true, at}`; the highest `at` wins, ties broken by the author key.
-fn newest_entries(document: &Value) -> HashMap<String, Value> {
-    let mut newest: HashMap<String, (u64, String, Value)> = HashMap::new();
-    let Some(slices) = document.as_object() else {
-        return HashMap::new();
-    };
-    for (author, slice) in slices {
-        let Some(files) = slice.get("files").and_then(Value::as_object) else {
-            continue;
-        };
-        for (path, entry) in files {
-            let at = entry["at"].as_u64().unwrap_or(0);
-            let wins = newest
-                .get(path)
-                .is_none_or(|(best_at, best_author, _)| (at, author) > (*best_at, best_author));
-            if wins {
-                newest.insert(path.clone(), (at, author.clone(), entry.clone()));
-            }
-        }
-    }
-    newest.into_iter().map(|(path, (_, _, entry))| (path, entry)).collect()
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
-/// Write through a hidden sibling and rename it, so an editor never sees half a file.
-/// The scanner skips hidden names, so the temp file never gets published.
-async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let name = path.file_name().context("no file name")?.to_string_lossy();
-    let temp = path.with_file_name(format!(".{name}.agent-knowledge"));
-    tokio::fs::write(&temp, bytes).await?;
-    tokio::fs::rename(&temp, path).await?;
-    Ok(())
-}
-
-fn file_sha(path: &Path) -> Option<String> {
-    std::fs::read(path).ok().map(|bytes| sha256_bytes(&bytes))
-}
-
-/// The mesh id and this member's nickname, from the membership's `ready` event.
-async fn wait_ready(events: &mut mpsc::UnboundedReceiver<String>) -> Result<(String, String)> {
+async fn wait_ready(events: &mut mpsc::UnboundedReceiver<String>) -> Result<String> {
     while let Some(event) = events.recv().await {
         let event: Value = serde_json::from_str(&event)?;
         if event["kind"] == "ready" {
-            let mesh = event["mesh"]
+            return event["mesh"]
                 .as_str()
                 .map(str::to_owned)
-                .context("ready event without a mesh id")?;
-            return Ok((mesh, event["nick"].as_str().unwrap_or_default().to_owned()));
+                .context("ready event without a mesh id");
         }
     }
     bail!("the mesh stopped before it was ready")
@@ -410,43 +643,4 @@ async fn wait_ready(events: &mut mpsc::UnboundedReceiver<String>) -> Result<(Str
 fn is_remote_state_change(event: &str) -> bool {
     serde_json::from_str::<Value>(event)
         .is_ok_and(|event| event["kind"] == "state_changed" && event["channel"] == "state" && event["is_self"] == false)
-}
-
-fn spool_dir() -> PathBuf {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let instance = NEXT.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("agent-knowledge-{}-{instance}", std::process::id()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn newest_entry_wins_across_author_slices() {
-        let document = json!({
-            "alice": { "files": {
-                "a.md": { "sha256": "old", "ticket": "t", "at": 1 },
-                "b.md": { "sha256": "b", "ticket": "t", "at": 5 },
-            }},
-            "bob": { "files": {
-                "a.md": { "sha256": "new", "ticket": "t", "at": 2 },
-                "b.md": { "deleted": true, "at": 6 },
-            }},
-        });
-        let view = newest_entries(&document);
-        assert_eq!(view["a.md"]["sha256"], "new");
-        assert_eq!(view["b.md"]["deleted"], true);
-    }
-
-    #[test]
-    fn equal_times_break_ties_by_author_and_non_objects_are_empty() {
-        let document = json!({
-            "alice": { "files": { "x": { "sha256": "from-alice", "ticket": "t", "at": 3 } } },
-            "bob": { "files": { "x": { "sha256": "from-bob", "ticket": "t", "at": 3 } } },
-        });
-        assert_eq!(newest_entries(&document)["x"]["sha256"], "from-bob");
-        assert!(newest_entries(&json!({})).is_empty());
-        assert!(newest_entries(&json!([])).is_empty());
-    }
 }
