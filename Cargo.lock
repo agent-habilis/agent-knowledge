@@ -56,11 +56,15 @@ dependencies = [
 name = "agent-knowledge"
 version = "0.1.0"
 dependencies = [
+ "agent-sync",
  "anyhow",
  "clap",
+ "getrandom 0.3.4",
  "habilis-network",
+ "habilis-network-chunks",
  "hex",
  "notify",
+ "postcard",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",

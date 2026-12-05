@@ -10,7 +10,11 @@ members = ["crates/agent-sync"]
 # Pinned to a release tag. Do not declare `iroh`:
 # habilis-network owns which iroh fork is in the graph.
 habilis-network = { git = "https://github.com/agent-habilis/habilis-network", tag = "v0.6.1", features = ["blob"] }
+agent-sync = { path = "crates/agent-sync" }
+habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", tag = "v0.6.1" }
 anyhow = "1"
+getrandom = "0.3"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 notify = "8"
