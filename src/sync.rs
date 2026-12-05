@@ -64,7 +64,6 @@ pub async fn run(
         member,
         blobs,
         known: HashMap::new(),
-        retry: false,
     };
 
     folder.reconcile().await;
@@ -85,10 +84,9 @@ pub async fn run(
             }
             Some(()) = ticks.recv() => folder.publish_local().await,
             _ = every.tick() => {
-                // A write the mesh refused (rate limit, frame size) gets no new watcher tick.
-                if folder.retry {
-                    folder.publish_local().await;
-                }
+                // A rescan on the timer catches what the watcher missed (Linux inotify drops
+                // events under load) and retries a write the mesh refused (rate limit).
+                folder.publish_local().await;
                 folder.reconcile().await;
             }
         }
@@ -188,18 +186,14 @@ struct Folder {
     /// The sha256 of each path as both the disk and the document last agreed on it.
     /// A watcher tick or a document entry that matches it is our own echo, and is skipped.
     known: HashMap<String, String>,
-    /// The last `publish_local` left a change unpublished, so the next timer tick retries it.
-    retry: bool,
 }
 
 impl Folder {
     async fn publish_local(&mut self) {
-        self.retry = false;
         let disk = match scan::scan(&self.root) {
             Ok(disk) => disk,
             Err(error) => {
                 eprintln!("scan failed: {error}");
-                self.retry = true;
                 return emit("error", json!({ "op": "scan", "error": error.to_string() }));
             }
         };
@@ -215,7 +209,6 @@ impl Folder {
                 }
                 Err(error) => {
                     eprintln!("publish {path} failed: {error:#}");
-                    self.retry = true;
                     emit(
                         "error",
                         json!({ "op": "index", "path": path, "error": format!("{error:#}") }),
@@ -243,7 +236,6 @@ impl Folder {
                 }
                 Err(error) => {
                     eprintln!("delete {path} failed: {error:#}");
-                    self.retry = true;
                     emit(
                         "error",
                         json!({ "op": "index_delete", "path": path, "error": format!("{error:#}") }),
