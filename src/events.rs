@@ -13,9 +13,25 @@ fn sink() -> &'static Option<Mutex<std::fs::File>> {
     static SINK: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
     SINK.get_or_init(|| {
         let path = std::env::var_os(ENV)?;
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)
+            .ok()?;
+        // A process killed mid-write leaves a line without its newline; start on a fresh one so
+        // our first event is not glued to it.
+        if ends_mid_line(&mut file) {
+            let _ = file.write_all(b"\n");
+        }
         Some(Mutex::new(file))
     })
+}
+
+fn ends_mid_line(file: &mut std::fs::File) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut last = [0u8; 1];
+    file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n'
 }
 
 /// Append `{"ev": <ev>, "ts_ms": <now>, ...fields}` to the event file, if one is set.
@@ -26,7 +42,8 @@ pub fn emit(ev: &str, fields: Value) {
         line.extend(fields);
     }
     if let Ok(mut file) = file.lock() {
-        let _ = writeln!(file, "{line}");
+        // One write per event, so a reader never sees half of one from a live process.
+        let _ = file.write_all(format!("{line}\n").as_bytes());
     }
 }
 
