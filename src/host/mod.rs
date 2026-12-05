@@ -3,3 +3,4 @@
 pub mod disk;
 pub mod net;
 pub mod store;
+pub mod topology;

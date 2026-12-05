@@ -22,6 +22,8 @@ export type PeerOptions = {
 export class Peer {
   readonly folder: string;
   readonly events: Events;
+  /** Extra env for this peer's process, set before it starts (e.g. `AGENT_KNOWLEDGE_MAX_PEERS`). */
+  readonly env: Record<string, string> = {};
   private proc: Subprocess<"ignore", "pipe", "pipe"> | null = null;
   private hash: string | null = null;
   private exitCode: number | null = null;
@@ -147,6 +149,7 @@ export class Peer {
       NO_COLOR: "1",
       RUST_LOG: process.env.RUST_LOG ?? "info,agent_knowledge=debug,agent_sync=debug",
     });
+    Object.assign(env, this.env);
     const stderrLog = this.stderrLog;
     appendFileSync(stderrLog, `\n${stamp()} [${this.name}] === agent-knowledge ${args.join(" ")}\n`);
     this.exitCode = null;

@@ -29,6 +29,7 @@ use crate::events::emit;
 use crate::host::disk::Disk;
 use crate::host::net::{self, Link};
 use crate::host::store::Store;
+use crate::host::topology;
 use crate::watch::watch;
 
 const MESH_NAME: &str = "agent-knowledge";
@@ -72,6 +73,7 @@ pub async fn run(
 
     let (sink, mut mesh_events) = membership::json_sink();
     let network = Network::from_env()?;
+    let max_peers = topology::max_peers_from_env().map_err(|error| anyhow!(error))?;
     let options = JoinOptions::default()
         .mesh(mesh)
         .name(Some(MESH_NAME.to_owned()))
@@ -111,6 +113,7 @@ pub async fn run(
         member,
         endpoint,
         directory,
+        max_peers,
         inputs,
         links: BTreeMap::new(),
         dialing: BTreeSet::new(),
@@ -235,6 +238,8 @@ struct Host {
     member: Membership,
     endpoint: Endpoint,
     directory: Directory,
+    /// The most links this device holds (see [`topology`]).
+    max_peers: usize,
     inputs: mpsc::Sender<Input>,
     links: BTreeMap<DeviceId, LinkHandle>,
     /// Endpoints with a dial in flight. Keyed by endpoint, so a slow dial to a peer's dead
@@ -286,6 +291,12 @@ impl Host {
                     // The mesh no longer lists this peer at this endpoint (it left, or moved to a
                     // new endpoint while the handshake ran).
                     link.connection.close(5u32.into(), b"not current");
+                    return;
+                }
+                if !self.neighbors().contains(&peer) {
+                    // Over the link cap, this device links to its ring neighbors only. The dialer
+                    // sees a different member list for now; it retries on a later tick.
+                    link.connection.close(6u32.into(), b"not a neighbor");
                     return;
                 }
                 if self.links.contains_key(&peer) {
@@ -554,23 +565,42 @@ impl Host {
                 .collect(),
         );
         // A link is kept only while the mesh lists its peer at its endpoint: a peer that left,
-        // or that came back on a new endpoint, is dropped.
-        let stale: Vec<DeviceId> = self
+        // or that came back on a new endpoint, is dropped. So is one that is no longer a ring
+        // neighbor, after devices joined.
+        let neighbors = self.neighbors();
+        let stale: Vec<(DeviceId, &str)> = self
             .links
             .iter()
-            .filter(|(peer, link)| self.directory.endpoint_of(peer) != Some(link.remote))
-            .map(|(peer, _)| peer.clone())
+            .filter_map(|(peer, link)| {
+                if self.directory.endpoint_of(peer) != Some(link.remote) {
+                    Some((peer.clone(), "no longer listed"))
+                } else if !neighbors.contains(peer) {
+                    Some((peer.clone(), "not a neighbor"))
+                } else {
+                    None
+                }
+            })
             .collect();
-        for peer in stale {
-            self.drop_link(&peer, "no longer listed");
+        for (peer, reason) in stale {
+            self.drop_link(&peer, reason);
         }
-        self.dial_missing();
+        self.dial_missing(&neighbors);
+    }
+
+    /// The peers this device links to: every listed peer, or its ring neighbors over the cap.
+    fn neighbors(&self) -> BTreeSet<DeviceId> {
+        let listed = self.directory.snapshot();
+        topology::neighbors(&self.device, listed.keys(), self.max_peers)
     }
 
     /// The device with the lower id dials, so two peers do not race two connections.
-    fn dial_missing(&mut self) {
+    fn dial_missing(&mut self, neighbors: &BTreeSet<DeviceId>) {
         for (peer, (endpoint_id, address)) in self.directory.snapshot() {
-            if self.device > peer || self.links.contains_key(&peer) || self.dialing.contains(&endpoint_id) {
+            if self.device > peer
+                || !neighbors.contains(&peer)
+                || self.links.contains_key(&peer)
+                || self.dialing.contains(&endpoint_id)
+            {
                 continue;
             }
             self.dialing.insert(endpoint_id);

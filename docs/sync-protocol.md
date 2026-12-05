@@ -87,6 +87,17 @@ ignored. Files move on a separate iroh endpoint with ALPN
 - Each side first sends its device id.
 - The acceptor admits only an endpoint the mesh state lists under that id.
 
+### Link cap
+
+A device holds at most 16 links (`DEFAULT_MAX_PEERS`; set
+`AGENT_KNOWLEDGE_MAX_PEERS` to change it, at least 2). Up to the cap, every
+pair links directly. Past it, each device sorts the listed device ids, its own
+included, into a ring and links only to the `max / 2` devices on each side.
+The rule is symmetric, so both ends agree on a link, and the ring is
+connected. A change still reaches every device: a device that applies a file
+records it in its own index and announces it to its own neighbors, hop by hop.
+Links to devices that stop being neighbors (when others join) are closed.
+
 ## Scanning
 
 The host walks the folder on watcher events and every 2 s. A file whose size
@@ -101,6 +112,8 @@ cache. Ignored: any path with a component that starts with `.` (which covers
   file is not indexed and an `index` error is reported.
 - Symlinks are not synced, and no path through a symlink is written or read.
 - No file versioning or trash yet. Tombstones are never collected.
+- Past the link cap, a change crosses the ring hop by hop, each device
+  applying it before passing it on.
 - The mesh is the trust boundary: any member can change any file. Two folders
   that share one `.agent-knowledge/device` (a copied folder) confuse each
   other; delete `device` and `index` in the copy.
