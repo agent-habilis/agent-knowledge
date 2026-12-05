@@ -616,6 +616,9 @@ impl Engine {
         if self.ignore.is_ignored(&info.name, info.kind == FileKind::Dir) {
             return Some("ignored".into());
         }
+        if (info.deleted || info.kind == FileKind::Dir) && (!info.chunks.is_empty() || info.size != 0) {
+            return Some("a dir or tombstone with content".into());
+        }
         if info.kind == FileKind::File && !info.deleted && info.chunk_map().is_none() {
             return Some("chunks do not add up to the root".into());
         }
@@ -784,8 +787,11 @@ impl Engine {
                 }
             }
             Winner::Right => {
+                // Named from the loser's own mtime, not our clock, so any device that keeps the
+                // same losing version names its copy the same and the copies merge.
+                let loser_secs = i64::try_from(local.mtime_ns.div_euclid(1_000_000_000)).unwrap_or(now_secs);
                 let copy = (local.kind == FileKind::File && !local.deleted)
-                    .then(|| conflict::copy_path(&local.name, now_secs, &local.modified_by));
+                    .then(|| conflict::copy_path(&local.name, loser_secs, &local.modified_by));
                 out.push(Action::Event(Event::Conflict {
                     path: local.name.clone(),
                     copy: copy.clone(),
@@ -889,7 +895,7 @@ impl Engine {
                     }));
                     continue;
                 }
-                let Some(source) = self.pick_source(&name, &root) else {
+                let Some(source) = self.pick_source(&name, &root, &hash) else {
                     // Nobody connected has it now; a later connect or index retries.
                     if let Some(pull) = self.pulls.get_mut(&name) {
                         pull.queued.push_front(chunk);
@@ -920,16 +926,40 @@ impl Engine {
 
     /// A connected, ready peer that announced this exact content, with the fewest requests in
     /// flight and room for one more.
-    fn pick_source(&self, name: &str, root: &Digest) -> Option<DeviceId> {
-        self.index
+    ///
+    /// If none has the file's exact content, fall back to any connected peer that announced the
+    /// chunk in some other file or version: a chunk is a chunk, wherever it lives.
+    fn pick_source(&self, name: &str, root: &Digest, hash: &Digest) -> Option<DeviceId> {
+        let usable = |device: DeviceId| {
+            let state = self.peers.get(&device)?;
+            (state.ready && state.in_flight < MAX_IN_FLIGHT_PER_PEER).then_some((state.in_flight, device))
+        };
+        let best = |devices: Vec<DeviceId>| devices.into_iter().filter_map(usable).min().map(|(_, device)| device);
+        let holders: Vec<DeviceId> = self
+            .index
             .holders(name, root)
             .into_iter()
-            .filter_map(|device| {
-                let state = self.peers.get(&device)?;
-                (state.ready && state.in_flight < MAX_IN_FLIGHT_PER_PEER).then_some((state.in_flight, device))
-            })
-            .min()
-            .map(|(_, device)| device)
+            .filter(|device| self.peers.contains_key(device))
+            .collect();
+        if !holders.is_empty() {
+            // Busy holders are waited for, not routed around: the fallback scans every entry.
+            return best(holders);
+        }
+        {
+            let any: Vec<DeviceId> = self
+                .index
+                .peers()
+                .filter(|(device, _)| self.peers.contains_key(*device))
+                .filter(|(_, known)| {
+                    known
+                        .files
+                        .values()
+                        .any(|info| !info.deleted && info.chunks.contains(hash))
+                })
+                .map(|(device, _)| device.clone())
+                .collect();
+            best(any)
+        }
     }
 
     fn write_chunk(&mut self, name: &str, chunk: usize, data: Vec<u8>, out: &mut Vec<Action>) {

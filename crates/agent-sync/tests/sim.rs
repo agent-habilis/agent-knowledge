@@ -893,11 +893,17 @@ fn unsafe_and_ignored_paths_from_a_peer_are_refused() {
         chunks: map.leaves().iter().copied().map(Digest::from).collect(),
         root: map.root().into(),
     };
+    let mut dir_with_content = entry("dir");
+    dir_with_content.kind = FileKind::Dir;
+    let mut forged_root = entry("forged");
+    forged_root.root = Digest([7; 32]);
     let files = vec![
         entry("../escape"),
         entry("/etc/passwd"),
         entry(".agent-knowledge/index"),
         entry(".git/config"),
+        dir_with_content,
+        forged_root,
     ];
     let now = sim.now_secs;
     let actions = sim.devices[b_index].engine.message(
@@ -911,7 +917,7 @@ fn unsafe_and_ignored_paths_from_a_peer_are_refused() {
     );
     sim.run(b_index, actions);
     sim.settle();
-    assert_eq!(sim.device("b").count(|e| matches!(e, Event::Refused { .. })), 4);
+    assert_eq!(sim.device("b").count(|e| matches!(e, Event::Refused { .. })), 6);
     assert!(sim.device("b").disk.files.is_empty());
 }
 
