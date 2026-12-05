@@ -6,6 +6,8 @@
 //! accepting side admits only an endpoint the mesh state lists under that device id, so the mesh
 //! stays the trust boundary.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agent_sync::model::DeviceId;
@@ -73,6 +75,12 @@ pub async fn accept(
         let connection = incoming.await?;
         let (mut send, mut recv) = connection.accept_bi().await?;
         let claimed = read_prelude(&mut recv).await?;
+        // The lower id dials. A dial from the other side is a bug or a second link to race the
+        // first: refuse it.
+        if claimed >= *me {
+            connection.close(4u32.into(), b"the lower id dials");
+            bail!("{claimed} dialed {me}, but the lower id dials");
+        }
         let listed = admit(connection.remote_id());
         if listed.as_ref() != Some(&claimed) {
             connection.close(2u32.into(), b"not a member");
@@ -109,6 +117,7 @@ async fn read_prelude(recv: &mut RecvStream) -> Result<DeviceId> {
 pub async fn drive(
     link: Link,
     mut outgoing: mpsc::UnboundedReceiver<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
     incoming: impl Fn(Message),
 ) -> Result<()> {
     let Link {
@@ -119,6 +128,7 @@ pub async fn drive(
     let writer = async {
         while let Some(frame) = outgoing.recv().await {
             send.write_all(&frame).await?;
+            queued.fetch_sub(frame.len(), Ordering::Relaxed);
         }
         let _ = send.finish();
         anyhow::Ok(())
@@ -173,9 +183,9 @@ mod tests {
 
         let (to_b, out_a) = mpsc::unbounded_channel();
         let (got_tx, mut got_rx) = mpsc::unbounded_channel();
-        tokio::spawn(drive(link_a, out_a, |_| {}));
+        tokio::spawn(drive(link_a, out_a, Default::default(), |_| {}));
         let (_keep, out_b) = mpsc::unbounded_channel::<Vec<u8>>();
-        tokio::spawn(drive(link_b, out_b, move |message| {
+        tokio::spawn(drive(link_b, out_b, Default::default(), move |message| {
             let _ = got_tx.send(message);
         }));
         to_b.send(encode(&Message::Ping).unwrap()).unwrap();

@@ -59,9 +59,24 @@ impl Disk {
         self.staging_dir().join(digest.to_hex())
     }
 
-    /// The real path for a relative engine path, or `None` if it could leave the folder.
+    /// The real path for a relative engine path, or `None` if it could leave the folder: a path
+    /// with an unsafe component, or one that passes through a symlink (a symlinked dir inside the
+    /// folder would point a write or a read outside it).
     fn resolve(&self, path: &str) -> Option<PathBuf> {
-        is_safe_path(path).then(|| self.root.join(path))
+        if !is_safe_path(path) {
+            return None;
+        }
+        let mut current = self.root.clone();
+        for part in path.split('/') {
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => return None,
+                Ok(_) => {}
+                // Nothing exists from here down, so nothing below can be a symlink.
+                Err(_) => break,
+            }
+        }
+        Some(self.root.join(path))
     }
 
     /// Walk the folder. A file whose size and mtime match its entry in `index` keeps that entry's
@@ -166,14 +181,23 @@ impl Disk {
         let _ = fs::remove_file(self.staging_path(path));
     }
 
-    /// True if `path` holds what `expect` says.
-    fn matches(&self, path: &Path, expect: &Expect) -> bool {
+    /// True if `path` holds what `expect` says. `known` is the size and mtime the index holds for
+    /// the expected file: a file that still has them is taken as unchanged without rehashing it,
+    /// as a scan would.
+    fn matches(&self, path: &Path, expect: &Expect, known: Option<(u64, i128)>) -> bool {
         let meta = fs::symlink_metadata(path);
         match expect {
             Expect::Absent => meta.is_err(),
             Expect::Dir => meta.is_ok_and(|meta| meta.is_dir()),
             Expect::File(root) => {
-                meta.is_ok_and(|meta| meta.is_file()) && hash_file(path).is_ok_and(|(_, got, _)| &got == root)
+                let Ok(meta) = meta else { return false };
+                if !meta.is_file() {
+                    return false;
+                }
+                if known.is_some_and(|(size, mtime)| meta.len() == size && mtime_ns(&meta) == mtime) {
+                    return true;
+                }
+                hash_file(path).is_ok_and(|(_, got, _)| &got == root)
             }
         }
     }
@@ -187,6 +211,7 @@ impl Disk {
         conflict_copy: Option<&str>,
         mtime_ns: i128,
         executable: bool,
+        known: Option<(u64, i128)>,
     ) -> Outcome {
         let Some(target) = self.resolve(path) else {
             return Outcome::Failed;
@@ -198,7 +223,7 @@ impl Disk {
                 None => return Outcome::Failed,
             },
         };
-        if !self.matches(&target, expect) {
+        if !self.matches(&target, expect, known) {
             return Outcome::Changed;
         }
         let staged = self.staging_path(path);
@@ -211,11 +236,11 @@ impl Disk {
                 fs::remove_dir(&target)?;
             }
             if let Some(copy) = &copy {
-                fs::rename(&target, copy)?;
+                fs::rename(&target, unused(copy))?;
             }
             let file = OpenOptions::new().write(true).open(&staged)?;
-            file.set_modified(system_time(mtime_ns))?;
             set_executable(&file, executable)?;
+            file.set_modified(system_time(mtime_ns))?;
             drop(file);
             fs::rename(&staged, &target)
         })();
@@ -236,14 +261,14 @@ impl Disk {
                 None => return Outcome::Failed,
             },
         };
-        if !self.matches(&target, expect) {
+        if !self.matches(&target, expect, None) {
             return Outcome::Changed;
         }
         let result = (|| -> io::Result<()> {
             if matches!(expect, Expect::File(_)) {
                 // A file losing a conflict to a dir is kept as its conflict copy.
                 match &copy {
-                    Some(copy) => fs::rename(&target, copy)?,
+                    Some(copy) => fs::rename(&target, unused(copy))?,
                     None => fs::remove_file(&target)?,
                 }
             }
@@ -252,11 +277,11 @@ impl Disk {
         if result.is_ok() { Outcome::Done } else { Outcome::Failed }
     }
 
-    pub fn remove(&self, path: &str, expect: &Expect) -> Outcome {
+    pub fn remove(&self, path: &str, expect: &Expect, known: Option<(u64, i128)>) -> Outcome {
         let Some(target) = self.resolve(path) else {
             return Outcome::Failed;
         };
-        if !self.matches(&target, expect) {
+        if !self.matches(&target, expect, known) {
             return Outcome::Changed;
         }
         let result = match expect {
@@ -266,6 +291,26 @@ impl Disk {
         };
         if result.is_ok() { Outcome::Done } else { Outcome::Failed }
     }
+}
+
+/// `path`, or the first `stem-N.ext` beside it that does not exist: a conflict copy never
+/// overwrites a file that is already there.
+fn unused(path: &Path) -> PathBuf {
+    if fs::symlink_metadata(path).is_err() {
+        return path.to_path_buf();
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
+        _ => (name.as_str(), ""),
+    };
+    (1..)
+        .map(|n| path.with_file_name(format!("{stem}-{n}{ext}")))
+        .find(|candidate| fs::symlink_metadata(candidate).is_err())
+        .expect("some suffix is free")
 }
 
 /// The chunk addresses, root and size of a file, read in 64 KiB pieces.
@@ -369,14 +414,18 @@ mod tests {
 
         disk.stage("x.md", 6).unwrap();
         disk.write("x.md", 0, b"remote").unwrap();
-        assert_eq!(disk.commit("x.md", &Expect::Absent, None, 1, false), Outcome::Changed);
+        assert_eq!(
+            disk.commit("x.md", &Expect::Absent, None, 1, false, None),
+            Outcome::Changed
+        );
         assert_eq!(
             disk.commit(
                 "x.md",
                 &Expect::File(local_root),
                 Some("x.copy.md"),
                 1_000_000_000,
-                true
+                true,
+                None
             ),
             Outcome::Done
         );
@@ -392,12 +441,48 @@ mod tests {
         let (dir, disk) = disk();
         fs::create_dir_all(dir.path().join("d")).unwrap();
         fs::write(dir.path().join("d/f"), "f").unwrap();
-        assert_eq!(disk.remove("d/f", &Expect::File(Digest([0; 32]))), Outcome::Changed);
-        assert_eq!(disk.remove("d", &Expect::Dir), Outcome::Failed);
+        assert_eq!(
+            disk.remove("d/f", &Expect::File(Digest([0; 32])), None),
+            Outcome::Changed
+        );
+        assert_eq!(disk.remove("d", &Expect::Dir, None), Outcome::Failed);
         let (_, root, _) = hash_file(&dir.path().join("d/f")).unwrap();
-        assert_eq!(disk.remove("d/f", &Expect::File(root)), Outcome::Done);
-        assert_eq!(disk.remove("d", &Expect::Dir), Outcome::Done);
+        assert_eq!(disk.remove("d/f", &Expect::File(root), None), Outcome::Done);
+        assert_eq!(disk.remove("d", &Expect::Dir, None), Outcome::Done);
         assert!(disk.read_chunk("../etc/passwd", 0, 10).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_symlink_is_refused() {
+        let (dir, disk) = disk();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        assert!(disk.read_chunk("link/secret", 0, 1).is_none());
+        disk.stage("link/new", 1).unwrap();
+        assert_eq!(
+            disk.commit("link/new", &Expect::Absent, None, 0, false, None),
+            Outcome::Failed
+        );
+        assert!(!outside.path().join("new").exists());
+    }
+
+    #[test]
+    fn a_conflict_copy_never_overwrites_an_existing_file() {
+        let (dir, disk) = disk();
+        fs::write(dir.path().join("x.md"), "local").unwrap();
+        fs::write(dir.path().join("x.copy.md"), "already here").unwrap();
+        let (_, root, _) = hash_file(&dir.path().join("x.md")).unwrap();
+        disk.stage("x.md", 6).unwrap();
+        disk.write("x.md", 0, b"remote").unwrap();
+        let outcome = disk.commit("x.md", &Expect::File(root), Some("x.copy.md"), 0, false, None);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("x.copy.md")).unwrap(),
+            "already here"
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("x.copy-1.md")).unwrap(), "local");
     }
 
     #[test]

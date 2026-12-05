@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +36,12 @@ const FOLDER: &str = "agent-knowledge";
 const IGNORE_FILE: &str = ".agentignore";
 /// The safety net under the watcher: a rescan, a fresh read of the peer directory, a redial.
 const TICK: Duration = Duration::from_secs(2);
+/// A peer that leaves more than this many bytes of our answers unread is flooding us with
+/// requests; it is disconnected. An honest peer keeps at most 16 chunk requests in flight.
+const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
+/// A published address dated further ahead than this is ignored: it would pin itself as the
+/// newest entry for its device.
+const MAX_CLOCK_AHEAD_MS: u64 = 60_000;
 /// Persisting the index is debounced to this.
 const PERSIST_EVERY: Duration = Duration::from_secs(1);
 
@@ -136,7 +143,7 @@ enum Input {
         link: Link,
     },
     DialFailed {
-        peer: DeviceId,
+        endpoint: EndpointId,
     },
     Message {
         peer: DeviceId,
@@ -177,6 +184,8 @@ impl Directory {
 struct LinkHandle {
     generation: u64,
     send: mpsc::UnboundedSender<Vec<u8>>,
+    /// Bytes handed to `send` and not written to the wire yet.
+    queued: Arc<AtomicUsize>,
     /// The peer's endpoint. A peer that restarts comes back on a new one.
     remote: EndpointId,
 }
@@ -191,7 +200,9 @@ struct Host {
     directory: Directory,
     inputs: mpsc::UnboundedSender<Input>,
     links: BTreeMap<DeviceId, LinkHandle>,
-    dialing: BTreeSet<DeviceId>,
+    /// Endpoints with a dial in flight. Keyed by endpoint, so a slow dial to a peer's dead
+    /// endpoint does not hold back a dial to its new one.
+    dialing: BTreeSet<EndpointId>,
     next_generation: u64,
     /// The address last merged into the mesh state, so it is only rewritten when it changes.
     published: Value,
@@ -223,7 +234,18 @@ impl Host {
     fn input(&mut self, input: Input) {
         match input {
             Input::Linked { peer, link } => {
-                self.dialing.remove(&peer);
+                let remote = link.connection.remote_id();
+                self.dialing.remove(&remote);
+                if self
+                    .directory
+                    .snapshot()
+                    .get(&peer)
+                    .is_some_and(|(current, _)| *current != remote)
+                {
+                    // A slow dial that finished after the peer moved to a new endpoint.
+                    link.connection.close(5u32.into(), b"stale endpoint");
+                    return;
+                }
                 if self.links.remove(&peer).is_some() {
                     // A new link from a linked device is a reconnect: the old one is dead (its
                     // process crashed and QUIC has not timed it out yet). Only the lower id dials,
@@ -235,12 +257,13 @@ impl Host {
                 let generation = self.next_generation;
                 self.next_generation += 1;
                 let (send, outgoing) = mpsc::unbounded_channel();
-                let remote = link.connection.remote_id();
+                let queued = Arc::new(AtomicUsize::new(0));
                 self.links.insert(
                     peer.clone(),
                     LinkHandle {
                         generation,
                         send,
+                        queued: queued.clone(),
                         remote,
                     },
                 );
@@ -249,7 +272,7 @@ impl Host {
                 tokio::spawn(async move {
                     let messages = inputs.clone();
                     let reader_peer = from.clone();
-                    let result = net::drive(link, outgoing, move |message| {
+                    let result = net::drive(link, outgoing, queued, move |message| {
                         let _ = messages.send(Input::Message {
                             peer: reader_peer.clone(),
                             generation,
@@ -266,8 +289,8 @@ impl Host {
                 let actions = self.engine.peer_connected(peer);
                 self.run(actions);
             }
-            Input::DialFailed { peer } => {
-                self.dialing.remove(&peer);
+            Input::DialFailed { endpoint } => {
+                self.dialing.remove(&endpoint);
             }
             Input::Message {
                 peer,
@@ -292,10 +315,13 @@ impl Host {
 
     /// Carry out the engine's actions, feeding results back until it asks for nothing more.
     fn run(&mut self, actions: Vec<Action>) {
-        let mut queue: VecDeque<Action> = actions.into();
-        while let Some(action) = queue.pop_front() {
-            queue.extend(self.act(action));
-        }
+        // Disk work runs here: tell the runtime, so the network tasks keep moving meanwhile.
+        tokio::task::block_in_place(|| {
+            let mut queue: VecDeque<Action> = actions.into();
+            while let Some(action) = queue.pop_front() {
+                queue.extend(self.act(action));
+            }
+        });
     }
 
     fn act(&mut self, action: Action) -> Vec<Action> {
@@ -304,7 +330,13 @@ impl Host {
             Action::Send { to, message } => {
                 match (self.links.get(&to), encode(&message)) {
                     (Some(link), Ok(frame)) => {
+                        let queued = link.queued.fetch_add(frame.len(), Ordering::Relaxed) + frame.len();
                         let _ = link.send.send(frame);
+                        if queued > MAX_QUEUED_BYTES {
+                            eprintln!("disconnecting {to}: {queued} bytes of answers unread");
+                            self.links.remove(&to);
+                            return self.engine.peer_disconnected(&to);
+                        }
                     }
                     (_, Err(error)) => eprintln!("cannot encode a message for {to}: {error}"),
                     (None, _) => {}
@@ -353,8 +385,14 @@ impl Host {
                     self.disk.unstage(&path);
                     agent_sync::engine::Outcome::Failed
                 } else {
-                    self.disk
-                        .commit(&path, &expect, conflict_copy.as_deref(), mtime_ns, executable)
+                    self.disk.commit(
+                        &path,
+                        &expect,
+                        conflict_copy.as_deref(),
+                        mtime_ns,
+                        executable,
+                        self.known(&path, &expect),
+                    )
                 };
                 self.engine.done(&path, outcome, now)
             }
@@ -367,7 +405,7 @@ impl Host {
                 self.engine.done(&path, outcome, now)
             }
             Action::Remove { path, expect } => {
-                let outcome = self.disk.remove(&path, &expect);
+                let outcome = self.disk.remove(&path, &expect, self.known(&path, &expect));
                 self.engine.done(&path, outcome, now)
             }
             Action::Unstage { path } => {
@@ -383,6 +421,19 @@ impl Host {
                 vec![]
             }
         }
+    }
+
+    /// The size and mtime the index holds for the file `expect` names, so the disk can confirm it
+    /// is unchanged without rehashing it.
+    fn known(&self, path: &str, expect: &agent_sync::engine::Expect) -> Option<(u64, i128)> {
+        let agent_sync::engine::Expect::File(root) = expect else {
+            return None;
+        };
+        self.engine
+            .index()
+            .get(path)
+            .filter(|info| !info.deleted && &info.root == root)
+            .map(|info| (info.size, info.mtime_ns))
     }
 
     fn persist(&mut self) {
@@ -443,6 +494,9 @@ impl Host {
                 continue;
             }
             let at = sync["at"].as_u64().unwrap_or(0);
+            if at > now_millis() + MAX_CLOCK_AHEAD_MS {
+                continue;
+            }
             if let Some(address) = net::address_from_json(&sync["addr"])
                 && newest.get(&device).is_none_or(|(best, _)| at > *best)
             {
@@ -468,10 +522,10 @@ impl Host {
                 let actions = self.engine.peer_disconnected(&peer);
                 self.run(actions);
             }
-            if self.device > peer || self.links.contains_key(&peer) || self.dialing.contains(&peer) {
+            if self.device > peer || self.links.contains_key(&peer) || self.dialing.contains(&endpoint_id) {
                 continue;
             }
-            self.dialing.insert(peer.clone());
+            self.dialing.insert(endpoint_id);
             let (endpoint, me, inputs) = (self.endpoint.clone(), self.device.clone(), self.inputs.clone());
             tokio::spawn(async move {
                 match net::dial(&endpoint, address, &me, &peer).await {
@@ -480,7 +534,7 @@ impl Host {
                     }
                     Err(error) => {
                         eprintln!("dial {peer} failed: {error:#}");
-                        let _ = inputs.send(Input::DialFailed { peer });
+                        let _ = inputs.send(Input::DialFailed { endpoint: endpoint_id });
                     }
                 }
             });
