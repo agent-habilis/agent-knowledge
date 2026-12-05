@@ -1105,3 +1105,92 @@ fn a_file_too_large_for_one_entry_is_not_indexed() {
             .any(|a| matches!(a, Action::Event(Event::Error { op, .. }) if op == "index"))
     );
 }
+
+#[test]
+fn a_holder_that_keeps_failing_is_not_asked_in_a_loop() {
+    let mut sim = Sim::new(&["b", "d"]);
+    let bytes = pseudo_random(256 * 1024, 13);
+    sim.write("b", "data.bin", &bytes);
+    sim.settle();
+    sim.stop("d");
+
+    // b's copy rots behind its engine's back, and b is d's only source.
+    let b = sim.idx("b");
+    sim.devices[b].disk.files.get_mut("data.bin").unwrap().bytes = pseudo_random(256 * 1024, 77);
+    sim.start("d");
+    sim.connect("b", "d");
+    let mut frames = 0;
+    while let Some((from, to, frame)) = sim.wire.pop_front() {
+        frames += 1;
+        assert!(frames < 200, "d keeps asking a holder that keeps failing");
+        sim.deliver(from, to, frame);
+    }
+    assert!(sim.read("d", "data.bin").is_none());
+
+    // Fresh source information: b rescans and announces what it really has.
+    sim.settle();
+    sim.assert_converged(&["b", "d"]);
+}
+
+#[test]
+fn a_merge_too_large_to_send_keeps_the_local_entry() {
+    let (a, b) = (DeviceId::new("a").unwrap(), DeviceId::new("b").unwrap());
+    // Each side's vector alone fits a frame; merged, they do not.
+    let vector = |prefix: &str| -> agent_sync::model::VersionVector {
+        (0..95_000)
+            .map(|i| (DeviceId::new(format!("{prefix}{i:0>90}")).unwrap(), 1))
+            .collect()
+    };
+    let entry = |bytes: &[u8], version, by: &DeviceId| {
+        let map = ChunkMap::build(bytes);
+        agent_sync::file::FileInfo {
+            name: "x.md".into(),
+            kind: FileKind::File,
+            size: map.size(),
+            mtime_ns: 1,
+            executable: false,
+            deleted: false,
+            version,
+            modified_by: by.clone(),
+            sequence: 1,
+            chunks: map.leaves().iter().copied().map(Digest::from).collect(),
+            root: map.root().into(),
+        }
+    };
+    let ours = entry(b"ours", vector("p"), &b);
+    let theirs = entry(b"theirs", vector("q"), &a);
+    assert!(agent_sync::protocol::entry_fits(&ours) && agent_sync::protocol::entry_fits(&theirs));
+
+    let mut index = Index::new(b.clone(), 1);
+    index.adopt(ours.clone());
+    let mut engine = Engine::new(FOLDER, index, Ignore::default());
+    engine.peer_connected(a.clone());
+    let hello = Message::Hello {
+        protocol: agent_sync::protocol::PROTOCOL_VERSION,
+        device: a.clone(),
+        folder: FOLDER.into(),
+        epoch: 9,
+        resume_after: 0,
+        resume_epoch: 0,
+    };
+    engine.message(&a, hello, 0);
+    let actions = engine.message(
+        &a,
+        Message::Index {
+            files: vec![theirs],
+            full: true,
+            last: true,
+        },
+        0,
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Event(Event::Error { op, .. }) if op == "merge"))
+    );
+    assert_eq!(
+        engine.index().get("x.md").unwrap().root,
+        ours.root,
+        "the local entry is kept"
+    );
+}

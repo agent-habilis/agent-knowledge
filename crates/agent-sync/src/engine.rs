@@ -564,6 +564,14 @@ impl Engine {
         } else if let Some(pending) = self.pending.remove(path) {
             if outcome != Outcome::Done {
                 self.held.insert(path.to_owned());
+                out.push(Action::Event(Event::Error {
+                    op: match pending {
+                        Pending::Remove(_) => "remove".into(),
+                        Pending::MakeDir(_) => "make_dir".into(),
+                    },
+                    path: Some(path.to_owned()),
+                    error: format!("{outcome:?}"),
+                }));
             } else {
                 let (info, event) = match pending {
                     Pending::Remove(info) => (info, Event::Removed { path: path.to_owned() }),
@@ -632,6 +640,10 @@ impl Engine {
         if let Some(state) = self.peers.get_mut(peer) {
             state.ready = true;
         }
+        // A peer (re)joined: every holder that failed a chunk gets another turn.
+        for pull in self.pulls.values_mut() {
+            pull.failed.clear();
+        }
         let every: BTreeSet<String> = self
             .index
             .peers()
@@ -668,6 +680,13 @@ impl Engine {
             accepted.push(info);
         }
         let names: Vec<String> = accepted.iter().map(|info| info.name.clone()).collect();
+        for name in &names {
+            // Fresh source information for this path.
+            if let Some(pull) = self.pulls.get_mut(name) {
+                pull.failed.clear();
+                self.waiting.insert(name.clone());
+            }
+        }
         self.index.record_peer(peer, &accepted);
         out.push(Action::Persist);
         self.replan(names, now_secs, out);
@@ -681,8 +700,8 @@ impl Engine {
         if self.ignore.is_ignored(&info.name, info.kind == FileKind::Dir) {
             return Some("ignored".into());
         }
-        if info.chunks.len() > protocol::MAX_FILE_CHUNKS {
-            return Some("too many chunks for one entry".into());
+        if info.chunks.len() > protocol::MAX_FILE_CHUNKS || !protocol::entry_fits(info) {
+            return Some("too large for one entry".into());
         }
         if (info.deleted || info.kind == FileKind::Dir) && (!info.chunks.is_empty() || info.size != 0) {
             return Some("a dir or tombstone with content".into());
@@ -861,6 +880,16 @@ impl Engine {
     fn resolve_conflict(&mut self, local: FileInfo, mut remote: FileInfo, now_secs: i64, out: &mut Vec<Action>) {
         // Whatever happens, the result has seen both sides.
         remote.version = remote.version.merged(&local.version);
+        if !protocol::entry_fits(&remote) {
+            // Two entries that each fit can merge into one that does not. Keep ours rather than
+            // record an entry no peer could be sent.
+            out.push(Action::Event(Event::Error {
+                op: "merge".into(),
+                path: Some(local.name.clone()),
+                error: "the merged entry is too large to send".into(),
+            }));
+            return;
+        }
         if local.same_content(&remote) {
             let adopted = self.index.adopt(remote).clone();
             out.push(Action::Persist);
@@ -1021,10 +1050,10 @@ impl Engine {
                     continue;
                 }
                 let Some(source) = self.pick_source(&name, &root, &hash, &failed) else {
-                    // Nobody connected has it now, or every holder failed it. A later connect,
-                    // index or response retries; failed holders get another turn then.
+                    // Nobody connected has it now, or every holder failed it. The failures stay until
+                    // there is fresh source information (a peer's Hello, a new index entry for the
+                    // path), so a holder that keeps failing is not asked again in a loop.
                     if let Some(pull) = self.pulls.get_mut(&name) {
-                        pull.failed.remove(&chunk);
                         pull.queued.push_front(chunk);
                     }
                     break;
@@ -1141,13 +1170,23 @@ impl Engine {
             .cloned()
             .collect();
         ready.sort_by_key(|dir| std::cmp::Reverse(dir.matches('/').count()));
+        let mut redecide = Vec::new();
         for dir in ready {
             if let Some(target) = self.deferred_dirs.remove(&dir) {
-                // Still the entry to apply? A newer one may have replaced the tombstone.
+                // Still the entry to apply? A newer remote entry may have replaced the tombstone, or
+                // a local change since may be concurrent with it: decide again then.
                 if self
                     .newest_remote(&dir)
                     .is_some_and(|newest| newest.version != target.version)
                 {
+                    continue;
+                }
+                if self
+                    .index
+                    .get(&dir)
+                    .is_some_and(|local| target.version.compare(&local.version) != Causality::Greater)
+                {
+                    redecide.push(target);
                     continue;
                 }
                 out.push(Action::Remove {
@@ -1156,6 +1195,9 @@ impl Engine {
                 });
                 self.pending.insert(dir, Pending::Remove(target));
             }
+        }
+        for target in redecide {
+            self.decide(target, 0, out);
         }
     }
 
