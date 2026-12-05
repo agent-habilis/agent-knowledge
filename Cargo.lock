@@ -61,6 +61,8 @@ dependencies = [
  "habilis-network",
  "hex",
  "notify",
+ "okf-core",
+ "okf-validator",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -3202,6 +3204,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
 dependencies = [
  "asn1-rs",
+]
+
+[[package]]
+name = "okf-core"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fa8243d1e3b2bd983b972afbe328fea56155ccfb38264b44c19045e54f24be0"
+
+[[package]]
+name = "okf-validator"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "483034084b028eb43a378a4c9b865a442f7a75ba6e6ec01b05dbd6acf20a4fcd"
+dependencies = [
+ "okf-core",
+ "serde_json",
 ]
 
 [[package]]
