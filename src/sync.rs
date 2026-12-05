@@ -15,10 +15,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use habilis_network::membership::{self, Inspect, JoinOptions, Membership, Messaging, Request};
 use habilis_network::net::direct::PayloadPath;
 use habilis_network::ops::blob::{self, BlobServer, BlobTicket, ContentId};
-use habilis_network::protocol::{Lookup, LookupOpts, Transport};
+use habilis_network::protocol::{Lookup, LookupOpts, RelayChoice, Transport};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::events::emit;
 use crate::scan::{self, resolve, sha256_bytes};
 use crate::watch::watch;
 
@@ -37,17 +38,18 @@ pub async fn run(
 ) -> Result<()> {
     let root = std::fs::canonicalize(&root).with_context(|| format!("no folder at {}", root.display()))?;
     let (sink, mut events) = membership::json_sink();
+    let network = Network::from_env()?;
     let options = JoinOptions::default()
         .mesh(mesh)
         .name(Some(MESH_NAME.to_owned()))
-        .lookup([Lookup::Mdns, Lookup::Dht, Lookup::Relay])
-        // The engine default plus `Relay`. Without it, 2 peers whose hole punch fails find each
-        // other through the relay but never link, because the relay is kept for lookup alone.
-        .transport([Transport::Udp, Transport::WebRtc, Transport::Multihop, Transport::Gossip, Transport::Relay]);
+        .lookup(network.lookups.clone())
+        .transport(network.transports());
     let member = membership::join(&options, sink).await.map_err(|error| anyhow!("{error}"))?;
-    on_ready(&wait_ready(&mut events).await?);
+    let (mesh_id, nick) = wait_ready(&mut events).await?;
+    emit("ready", json!({ "mesh": mesh_id, "peer_id": nick, "root": root.display().to_string() }));
+    on_ready(&mesh_id);
 
-    let blobs = BlobServer::start(LookupOpts::public_preset(), spool_dir(), None, PayloadPath::RelayAllowed)
+    let blobs = BlobServer::start(network.lookup_opts(), spool_dir(), None, network.payload_path())
         .await
         .map_err(|error| anyhow!("{error}"))?;
     let (_watcher, mut ticks) = watch(&root)?;
@@ -61,19 +63,81 @@ pub async fn run(
     loop {
         tokio::select! {
             () = &mut shutdown => break,
-            Some(()) = ticks.recv() => folder.publish_local().await,
             Some(event) = events.recv() => {
+                emit_membership(&event);
                 // Not the event's own document: events queue up while a download runs, and an
                 // older snapshot that lacks a path would delete a file that a newer one has.
                 if is_remote_state_change(&event) {
                     folder.reconcile().await;
                 }
             }
+            Some(()) = ticks.recv() => folder.publish_local().await,
             _ = every.tick() => folder.reconcile().await,
         }
     }
     folder.blobs.shutdown().await;
-    membership::depart(folder.member.node).await.map_err(|error| anyhow!("{error}"))
+    let departed = membership::depart(folder.member.node).await.map_err(|error| anyhow!("{error}"));
+    emit("stopped", json!({}));
+    departed
+}
+
+/// Which lookups and transports the mesh uses. `AGENT_KNOWLEDGE_LOOKUP` overrides the public
+/// default, for tests: `loopback` keeps the mesh on this machine, or a comma list of
+/// `mdns`, `dht`, `relay`.
+struct Network {
+    lookups: Vec<Lookup>,
+}
+
+impl Network {
+    fn from_env() -> Result<Self> {
+        let Ok(spec) = std::env::var("AGENT_KNOWLEDGE_LOOKUP") else {
+            return Ok(Self { lookups: vec![Lookup::Mdns, Lookup::Dht, Lookup::Relay] });
+        };
+        if spec.trim() == "loopback" {
+            return Ok(Self { lookups: Vec::new() });
+        }
+        let lookups = spec
+            .split(',')
+            .map(|name| name.trim().parse::<Lookup>().map_err(|error| anyhow!("AGENT_KNOWLEDGE_LOOKUP: {error}")))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { lookups })
+    }
+
+    fn has_relay(&self) -> bool {
+        self.lookups.contains(&Lookup::Relay)
+    }
+
+    /// The engine default plus `Relay` when the relay is a lookup. Without it, 2 peers whose hole
+    /// punch fails find each other through the relay but never link, because the relay is kept
+    /// for lookup alone. `Relay` as a transport needs `Relay` as a lookup.
+    fn transports(&self) -> Vec<Transport> {
+        let mut transports = vec![Transport::Udp, Transport::WebRtc, Transport::Multihop, Transport::Gossip];
+        if self.has_relay() {
+            transports.push(Transport::Relay);
+        }
+        transports
+    }
+
+    fn lookup_opts(&self) -> LookupOpts {
+        let relay = if self.has_relay() { RelayChoice::Pinned } else { RelayChoice::Disabled };
+        LookupOpts::new(relay)
+            .mdns(self.lookups.contains(&Lookup::Mdns))
+            .dht(self.lookups.contains(&Lookup::Dht))
+    }
+
+    fn payload_path(&self) -> PayloadPath {
+        if self.has_relay() { PayloadPath::RelayAllowed } else { PayloadPath::DirectOnly }
+    }
+}
+
+/// Mirror the membership events a test cares about into the event file.
+fn emit_membership(event: &str) {
+    let Ok(event) = serde_json::from_str::<Value>(event) else { return };
+    match event["kind"].as_str() {
+        Some("joined") => emit("peer_joined", json!({ "nick": event["nick"], "key": event["key"] })),
+        Some("left") => emit("peer_left", json!({ "nick": event["nick"], "key": event["key"] })),
+        _ => {}
+    }
 }
 
 struct Folder {
@@ -89,7 +153,10 @@ impl Folder {
     async fn publish_local(&mut self) {
         let disk = match scan::scan(&self.root) {
             Ok(disk) => disk,
-            Err(error) => return eprintln!("scan failed: {error}"),
+            Err(error) => {
+                eprintln!("scan failed: {error}");
+                return emit("error", json!({ "op": "scan", "error": error.to_string() }));
+            }
         };
         for (path, sha) in &disk {
             if self.known.get(path) == Some(sha) {
@@ -98,9 +165,13 @@ impl Folder {
             match self.publish(path, sha).await {
                 Ok(()) => {
                     eprintln!("↑ {path}");
+                    emit("indexed", json!({ "path": path, "deleted": false, "sha256": sha }));
                     self.known.insert(path.clone(), sha.clone());
                 }
-                Err(error) => eprintln!("publish {path} failed: {error:#}"),
+                Err(error) => {
+                    eprintln!("publish {path} failed: {error:#}");
+                    emit("error", json!({ "op": "index", "path": path, "error": format!("{error:#}") }));
+                }
             }
         }
         let gone: Vec<String> = self.known.keys().filter(|path| !disk.contains_key(*path)).cloned().collect();
@@ -108,9 +179,13 @@ impl Folder {
             match self.merge(json!({ "files": { &path: null } })).await {
                 Ok(()) => {
                     eprintln!("↑ deleted {path}");
+                    emit("indexed", json!({ "path": path, "deleted": true }));
                     self.known.remove(&path);
                 }
-                Err(error) => eprintln!("delete {path} failed: {error:#}"),
+                Err(error) => {
+                    eprintln!("delete {path} failed: {error:#}");
+                    emit("error", json!({ "op": "index_delete", "path": path, "error": format!("{error:#}") }));
+                }
             }
         }
     }
@@ -155,9 +230,13 @@ impl Folder {
             match self.download(path, sha, ticket).await {
                 Ok(()) => {
                     eprintln!("↓ {path}");
+                    emit("committed", json!({ "path": path, "sha256": sha }));
                     self.known.insert(path.clone(), sha.to_owned());
                 }
-                Err(error) => eprintln!("download {path} failed: {error:#}"),
+                Err(error) => {
+                    eprintln!("download {path} failed: {error:#}");
+                    emit("error", json!({ "op": "download", "path": path, "error": format!("{error:#}") }));
+                }
             }
         }
         let gone: Vec<String> = self.known.keys().filter(|path| !files.contains_key(*path)).cloned().collect();
@@ -168,6 +247,7 @@ impl Folder {
             if file_sha(&local).is_some() && file_sha(&local) == synced {
                 let _ = std::fs::remove_file(&local);
                 eprintln!("↓ deleted {path}");
+                emit("removed", json!({ "path": path }));
             }
         }
     }
@@ -207,11 +287,13 @@ fn file_sha(path: &Path) -> Option<String> {
     std::fs::read(path).ok().map(|bytes| sha256_bytes(&bytes))
 }
 
-async fn wait_ready(events: &mut mpsc::UnboundedReceiver<String>) -> Result<String> {
+/// The mesh id and this member's nickname, from the membership's `ready` event.
+async fn wait_ready(events: &mut mpsc::UnboundedReceiver<String>) -> Result<(String, String)> {
     while let Some(event) = events.recv().await {
         let event: Value = serde_json::from_str(&event)?;
         if event["kind"] == "ready" {
-            return event["mesh"].as_str().map(str::to_owned).context("ready event without a mesh id");
+            let mesh = event["mesh"].as_str().map(str::to_owned).context("ready event without a mesh id")?;
+            return Ok((mesh, event["nick"].as_str().unwrap_or_default().to_owned()));
         }
     }
     bail!("the mesh stopped before it was ready")
