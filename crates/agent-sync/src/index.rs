@@ -84,6 +84,13 @@ impl Index {
         self.epoch
     }
 
+    /// Who bumps version vectors: this device in this incarnation of its index. A device that
+    /// lost its index starts counting again under a new actor, so a counter it hands out can
+    /// never collide with one it handed out before the reset.
+    pub fn actor(&self) -> DeviceId {
+        DeviceId::new(format!("{}-{:016x}", self.device, self.epoch)).expect("a device id plus hex is a device id")
+    }
+
     pub fn device(&self) -> &DeviceId {
         &self.device
     }
@@ -113,7 +120,7 @@ impl Index {
             return None;
         }
         let base = previous.map(|previous| previous.version.clone()).unwrap_or_default();
-        observed.version = base.bumped(&self.device);
+        observed.version = base.bumped(&self.actor());
         observed.modified_by = self.device.clone();
         Some(self.commit(observed))
     }
@@ -127,7 +134,7 @@ impl Index {
     /// Record a resolved conflict: the winner's content under a version that has seen both sides,
     /// bumped by us so it supersedes both.
     pub fn resolve(&mut self, mut winner: FileInfo, loser: &FileInfo) -> &FileInfo {
-        winner.version = winner.version.merged(&loser.version).bumped(&self.device);
+        winner.version = winner.version.merged(&loser.version).bumped(&self.actor());
         self.commit(winner)
     }
 
@@ -226,11 +233,11 @@ mod tests {
         let a = dev("a");
         let mut index = Index::new(a.clone(), 1);
         let first = index.record_local(file("x", b"1", &a)).unwrap().clone();
-        assert_eq!(first.version.get(&a), 1);
+        assert_eq!(first.version.get(&index.actor()), 1);
         assert_eq!(first.sequence, 1);
 
         let second = index.record_local(file("x", b"2", &a)).unwrap().clone();
-        assert_eq!(second.version.get(&a), 2);
+        assert_eq!(second.version.get(&index.actor()), 2);
         assert_eq!(second.sequence, 2);
         assert_eq!(second.version.compare(&first.version), Causality::Greater);
     }
@@ -255,7 +262,7 @@ mod tests {
         gone.deleted = true;
         let tombstone = index.record_local(gone).unwrap().clone();
         assert!(tombstone.deleted);
-        assert_eq!(tombstone.version.get(&a), 2);
+        assert_eq!(tombstone.version.get(&index.actor()), 2);
 
         let mut never = file("never-seen", b"", &a);
         never.deleted = true;
