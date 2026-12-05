@@ -1,6 +1,6 @@
 //! The index: this device's view of every path, plus what each peer has announced.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +30,10 @@ pub struct Index {
     /// The last sequence handed out to a local entry.
     sequence: u64,
     peers: BTreeMap<DeviceId, PeerIndex>,
+    /// Which present local files hold each chunk. Derived from `local`, so it is not persisted:
+    /// [`Index::rebuild`] restores it after deserializing.
+    #[serde(skip)]
+    chunk_owners: BTreeMap<crate::file::Digest, BTreeSet<String>>,
 }
 
 impl Index {
@@ -40,6 +44,39 @@ impl Index {
             local: BTreeMap::new(),
             sequence: 0,
             peers: BTreeMap::new(),
+            chunk_owners: BTreeMap::new(),
+        }
+    }
+
+    /// Rebuild what is derived from the persisted fields. Call after deserializing.
+    pub fn rebuild(&mut self) {
+        self.chunk_owners.clear();
+        let entries: Vec<(String, Vec<crate::file::Digest>)> = self
+            .local
+            .values()
+            .filter(|info| !info.deleted)
+            .map(|info| (info.name.clone(), info.chunks.clone()))
+            .collect();
+        for (name, chunks) in entries {
+            self.own_chunks(&name, &chunks);
+        }
+    }
+
+    fn own_chunks(&mut self, name: &str, chunks: &[crate::file::Digest]) {
+        for chunk in chunks {
+            self.chunk_owners.entry(*chunk).or_default().insert(name.to_owned());
+        }
+    }
+
+    fn disown_chunks(&mut self, name: &str) {
+        let Some(previous) = self.local.get(name) else { return };
+        for chunk in previous.chunks.clone() {
+            if let Some(owners) = self.chunk_owners.get_mut(&chunk) {
+                owners.remove(name);
+                if owners.is_empty() {
+                    self.chunk_owners.remove(&chunk);
+                }
+            }
         }
     }
 
@@ -98,6 +135,10 @@ impl Index {
         self.sequence += 1;
         info.sequence = self.sequence;
         let name = info.name.clone();
+        self.disown_chunks(&name);
+        if !info.deleted {
+            self.own_chunks(&name, &info.chunks);
+        }
         self.local.insert(name.clone(), info);
         &self.local[&name]
     }
@@ -139,11 +180,10 @@ impl Index {
     /// A local, present file that holds a chunk with this address, and the chunk's position:
     /// where to read it to serve a peer, or to reuse it instead of fetching it.
     pub fn find_chunk(&self, hash: &crate::file::Digest) -> Option<(&FileInfo, usize)> {
-        self.local.values().filter(|info| !info.deleted).find_map(|info| {
-            info.chunks
-                .iter()
-                .position(|chunk| chunk == hash)
-                .map(|position| (info, position))
+        self.chunk_owners.get(hash)?.iter().find_map(|name| {
+            let info = self.local.get(name)?;
+            let position = info.chunks.iter().position(|chunk| chunk == hash)?;
+            Some((info, position))
         })
     }
 
@@ -308,7 +348,8 @@ mod tests {
         let mut index = Index::new(a.clone(), 1);
         index.record_local(file("x", &vec![3u8; 70_000], &a));
         let bytes = postcard::to_allocvec(&index).unwrap();
-        let back: Index = postcard::from_bytes(&bytes).unwrap();
+        let mut back: Index = postcard::from_bytes(&bytes).unwrap();
+        back.rebuild();
         assert_eq!(back, index);
     }
 }
