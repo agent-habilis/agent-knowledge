@@ -232,15 +232,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atomic-polyfill"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
-dependencies = [
- "critical-section",
-]
-
-[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -459,12 +450,6 @@ name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
-
-[[package]]
-name = "byteorder"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "bytes"
@@ -1293,7 +1278,7 @@ dependencies = [
  "fixedbitset",
  "futures-core",
  "pin-project-lite",
- "spin 0.10.1",
+ "spin",
 ]
 
 [[package]]
@@ -1503,8 +1488,8 @@ dependencies = [
 
 [[package]]
 name = "habilis-network"
-version = "0.6.0"
-source = "git+https://github.com/agent-habilis/habilis-network?rev=311557e7f9eb3ee273afee2e1bc4c49dc8d2f453#311557e7f9eb3ee273afee2e1bc4c49dc8d2f453"
+version = "0.6.1"
+source = "git+https://github.com/agent-habilis/habilis-network?rev=c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4#c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1513,6 +1498,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "futures-util",
+ "habilis-network-chunks",
  "habilis-network-doc",
  "habilis-network-iroh-gossip-transport",
  "habilis-network-iroh-multihop-transport",
@@ -1545,12 +1531,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "habilis-network-chunks"
+version = "0.6.1"
+source = "git+https://github.com/agent-habilis/habilis-network?rev=c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4#c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "js-sys",
+ "num-traits",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "habilis-network-doc"
-version = "0.6.0"
-source = "git+https://github.com/agent-habilis/habilis-network?rev=311557e7f9eb3ee273afee2e1bc4c49dc8d2f453#311557e7f9eb3ee273afee2e1bc4c49dc8d2f453"
+version = "0.6.1"
+source = "git+https://github.com/agent-habilis/habilis-network?rev=c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4#c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4"
 dependencies = [
  "bs58",
  "chacha20poly1305",
+ "habilis-network-chunks",
  "habilis-network-protocol",
  "habilis-network-util",
  "serde",
@@ -1560,8 +1561,8 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-gossip-transport"
-version = "0.6.0"
-source = "git+https://github.com/agent-habilis/habilis-network?rev=311557e7f9eb3ee273afee2e1bc4c49dc8d2f453#311557e7f9eb3ee273afee2e1bc4c49dc8d2f453"
+version = "0.6.1"
+source = "git+https://github.com/agent-habilis/habilis-network?rev=c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4#c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4"
 dependencies = [
  "bytes",
  "habilis-network-iroh-transport-util",
@@ -1578,8 +1579,8 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-multihop-transport"
-version = "0.6.0"
-source = "git+https://github.com/agent-habilis/habilis-network?rev=311557e7f9eb3ee273afee2e1bc4c49dc8d2f453#311557e7f9eb3ee273afee2e1bc4c49dc8d2f453"
+version = "0.6.1"
+source = "git+https://github.com/agent-habilis/habilis-network?rev=c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4#c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1598,16 +1599,16 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.6.0"
-source = "git+https://github.com/agent-habilis/habilis-network?rev=311557e7f9eb3ee273afee2e1bc4c49dc8d2f453#311557e7f9eb3ee273afee2e1bc4c49dc8d2f453"
+version = "0.6.1"
+source = "git+https://github.com/agent-habilis/habilis-network?rev=c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4#c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.6.0"
-source = "git+https://github.com/agent-habilis/habilis-network?rev=311557e7f9eb3ee273afee2e1bc4c49dc8d2f453#311557e7f9eb3ee273afee2e1bc4c49dc8d2f453"
+version = "0.6.1"
+source = "git+https://github.com/agent-habilis/habilis-network?rev=c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4#c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1633,8 +1634,8 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-logging"
-version = "0.6.0"
-source = "git+https://github.com/agent-habilis/habilis-network?rev=311557e7f9eb3ee273afee2e1bc4c49dc8d2f453#311557e7f9eb3ee273afee2e1bc4c49dc8d2f453"
+version = "0.6.1"
+source = "git+https://github.com/agent-habilis/habilis-network?rev=c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4#c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4"
 dependencies = [
  "anyhow",
  "habilis-network-protocol",
@@ -1646,8 +1647,8 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-protocol"
-version = "0.6.0"
-source = "git+https://github.com/agent-habilis/habilis-network?rev=311557e7f9eb3ee273afee2e1bc4c49dc8d2f453#311557e7f9eb3ee273afee2e1bc4c49dc8d2f453"
+version = "0.6.1"
+source = "git+https://github.com/agent-habilis/habilis-network?rev=c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4#c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1671,8 +1672,8 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-util"
-version = "0.6.0"
-source = "git+https://github.com/agent-habilis/habilis-network?rev=311557e7f9eb3ee273afee2e1bc4c49dc8d2f453#311557e7f9eb3ee273afee2e1bc4c49dc8d2f453"
+version = "0.6.1"
+source = "git+https://github.com/agent-habilis/habilis-network?rev=c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4#c9da1cb03669df2105d22b7c7ce6f2b02ad0a5f4"
 dependencies = [
  "libc",
  "rustix",
@@ -1680,15 +1681,6 @@ dependencies = [
  "tracing",
  "vergen-gitcl",
  "web-time",
-]
-
-[[package]]
-name = "hash32"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
-dependencies = [
- "byteorder",
 ]
 
 [[package]]
@@ -1704,20 +1696,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
  "foldhash",
-]
-
-[[package]]
-name = "heapless"
-version = "0.7.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdc6457c0eb62c71aac4bc17216026d8410337c4126773b9c5daba343f17964f"
-dependencies = [
- "atomic-polyfill",
- "hash32",
- "rustc_version",
- "serde",
- "spin 0.9.9",
- "stable_deref_trait",
 ]
 
 [[package]]
@@ -2173,7 +2151,7 @@ dependencies = [
 [[package]]
 name = "iroh"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=e970dd25148386850feaffbac044bba64765fe73#e970dd25148386850feaffbac044bba64765fe73"
+source = "git+https://github.com/agent-habilis/iroh?rev=5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7#5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7"
 dependencies = [
  "axum",
  "backon",
@@ -2224,7 +2202,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=e970dd25148386850feaffbac044bba64765fe73#e970dd25148386850feaffbac044bba64765fe73"
+source = "git+https://github.com/agent-habilis/iroh?rev=5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7#5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -2242,7 +2220,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=e970dd25148386850feaffbac044bba64765fe73#e970dd25148386850feaffbac044bba64765fe73"
+source = "git+https://github.com/agent-habilis/iroh?rev=5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7#5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -2264,8 +2242,8 @@ dependencies = [
 
 [[package]]
 name = "iroh-gossip"
-version = "0.102.0"
-source = "git+https://github.com/agent-habilis/iroh-gossip?rev=810fc0fdd5541e7bd337fc6212a61cb6e18ac264#810fc0fdd5541e7bd337fc6212a61cb6e18ac264"
+version = "0.103.0"
+source = "git+https://github.com/agent-habilis/iroh-gossip?rev=e7a7120de7de78174d41f3870bffa7c2f0e6c95b#e7a7120de7de78174d41f3870bffa7c2f0e6c95b"
 dependencies = [
  "blake3",
  "bytes",
@@ -2291,7 +2269,7 @@ dependencies = [
 [[package]]
 name = "iroh-mainline-address-lookup"
 version = "0.4.0"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=a40fd1371cfdb627428b7050268cc9016310aa82#a40fd1371cfdb627428b7050268cc9016310aa82"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=2f6c0d2c6d292dd4790f097b4af416b6c2025907#2f6c0d2c6d292dd4790f097b4af416b6c2025907"
 dependencies = [
  "derive_more",
  "iroh",
@@ -2308,7 +2286,7 @@ dependencies = [
 [[package]]
 name = "iroh-mdns-address-lookup"
 version = "0.4.0"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=a40fd1371cfdb627428b7050268cc9016310aa82#a40fd1371cfdb627428b7050268cc9016310aa82"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=2f6c0d2c6d292dd4790f097b4af416b6c2025907#2f6c0d2c6d292dd4790f097b4af416b6c2025907"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -2362,7 +2340,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=e970dd25148386850feaffbac044bba64765fe73#e970dd25148386850feaffbac044bba64765fe73"
+source = "git+https://github.com/agent-habilis/iroh?rev=5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7#5d1260f7de2a68c5aeb6ffde47e8c38ecadf3ae7"
 dependencies = [
  "blake3",
  "bytes",
@@ -3484,7 +3462,6 @@ dependencies = [
  "cobs",
  "embedded-io 0.4.0",
  "embedded-io 0.6.1",
- "heapless",
  "postcard-derive",
  "serde",
 ]
@@ -4284,15 +4261,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "spin"
-version = "0.9.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
-dependencies = [
- "lock_api",
 ]
 
 [[package]]
