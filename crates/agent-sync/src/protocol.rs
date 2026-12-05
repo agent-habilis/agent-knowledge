@@ -15,11 +15,18 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// A frame body may not exceed this. A 64 KiB chunk and a batch of index entries fit easily; a
 /// larger length prefix means a broken or hostile peer.
-pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Index entries are sent in batches that encode to at most this, so a large folder never
 /// produces a frame near the limit.
 pub const INDEX_BATCH_BYTES: usize = 512 * 1024;
+
+/// Room for the message envelope around a batch of entries.
+const ENVELOPE_BYTES: usize = 64;
+
+/// The most chunks one index entry may list, so any entry fits a frame on its own: about 15 GiB
+/// at 64 KiB a chunk. The engine refuses to index or accept a larger file.
+pub const MAX_FILE_CHUNKS: usize = (MAX_FRAME_BYTES - 64 * 1024) / 33;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -98,7 +105,7 @@ pub fn index_batches(files: Vec<FileInfo>, full: bool) -> Vec<Message> {
         let size = postcard::to_allocvec(&info)
             .map(|bytes| bytes.len())
             .unwrap_or(INDEX_BATCH_BYTES);
-        if !batch.is_empty() && batch_bytes + size > INDEX_BATCH_BYTES {
+        if !batch.is_empty() && batch_bytes + size + ENVELOPE_BYTES > INDEX_BATCH_BYTES {
             batches.push(std::mem::take(&mut batch));
             batch_bytes = 0;
         }
