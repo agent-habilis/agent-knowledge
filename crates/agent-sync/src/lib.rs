@@ -9,7 +9,9 @@ pub mod file;
 pub mod ignore;
 pub mod index;
 pub mod model;
+pub mod protocol;
 
 pub use file::{Digest, FileInfo, FileKind};
 pub use index::Index;
 pub use model::{Causality, DeviceId, VersionVector};
+pub use protocol::Message;
