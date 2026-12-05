@@ -5,7 +5,9 @@
 //! That keeps it deterministic, testable without I/O, and buildable for `wasm32`.
 
 pub mod conflict;
+pub mod file;
 pub mod ignore;
 pub mod model;
 
+pub use file::{Digest, FileInfo, FileKind};
 pub use model::{Causality, DeviceId, VersionVector};

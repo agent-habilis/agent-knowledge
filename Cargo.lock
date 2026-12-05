@@ -72,6 +72,8 @@ dependencies = [
 name = "agent-sync"
 version = "0.1.0"
 dependencies = [
+ "habilis-network-chunks",
+ "postcard",
  "serde",
 ]
 
