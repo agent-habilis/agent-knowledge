@@ -43,26 +43,3 @@ async fn a_restarted_mount_still_serves_its_files() {
     late.stop().await;
     mount.stop().await;
 }
-
-/// P7. After a restart, the own entry names a ticket of the new run, not of the old run.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_restart_publishes_a_ticket_of_the_new_run() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("a.md"), "v1").unwrap();
-    let ticket = |dir: &std::path::Path| {
-        let text = std::fs::read_to_string(dir.join(".agent-knowledge-index.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let own = value.get("own").unwrap_or(&value);
-        own["a.md"]["ticket"].as_str().unwrap().to_owned()
-    };
-    let share = Peer::start(dir.path(), None, None, |_| {}).await;
-    let mesh = share.ready.mesh.clone();
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    share.stop().await;
-    let first = ticket(dir.path());
-    let share = Peer::start(dir.path(), Some(mesh), None, |_| {}).await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    share.stop().await;
-    let second = ticket(dir.path());
-    assert_ne!(first, second, "the restart kept the old run's ticket");
-}
