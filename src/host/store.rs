@@ -25,20 +25,14 @@ impl Store {
     /// The store in `meta_dir` (`<folder>/.agent-knowledge`).
     pub fn new(meta_dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(meta_dir)?;
-        Ok(Self {
-            dir: meta_dir.to_path_buf(),
-        })
+        Ok(Self { dir: meta_dir.to_path_buf() })
     }
 
     /// Take the folder for this process. A second process on the same folder (another session,
     /// another mount of it) would clear the first one's staging files and write the same index
     /// from a different memory, so it is refused.
     pub fn lock(&self) -> io::Result<FolderLock> {
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.dir.join("lock"))?;
+        let file = File::options().create(true).truncate(false).write(true).open(self.dir.join("lock"))?;
         match file.try_lock() {
             Ok(()) => Ok(FolderLock { _file: file }),
             Err(fs::TryLockError::WouldBlock) => Err(io::Error::other(format!(
@@ -184,10 +178,7 @@ mod tests {
 
         fs::remove_file(dir.path().join("index")).unwrap();
         fs::create_dir(dir.path().join("index")).unwrap();
-        assert!(
-            store.load(&device).is_err(),
-            "a read error must not become a fresh index"
-        );
+        assert!(store.load(&device).is_err(), "a read error must not become a fresh index");
     }
 
     #[test]

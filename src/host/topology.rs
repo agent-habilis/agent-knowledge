@@ -29,9 +29,7 @@ pub fn max_peers_from_env() -> Result<usize, String> {
 fn parse_max_peers(text: &str) -> Result<usize, String> {
     match text.trim().parse::<usize>() {
         Ok(max) if max >= MIN_MAX_PEERS => Ok(max),
-        _ => Err(format!(
-            "{MAX_PEERS_ENV}={text:?}: expected a whole number of at least {MIN_MAX_PEERS}"
-        )),
+        _ => Err(format!("{MAX_PEERS_ENV}={text:?}: expected a whole number of at least {MIN_MAX_PEERS}")),
     }
 }
 
@@ -46,10 +44,7 @@ pub fn neighbors<'a>(me: &DeviceId, peers: impl IntoIterator<Item = &'a DeviceId
     ring.insert(at, me);
     let n = ring.len();
     let reach = (max / 2).max(1);
-    (1..=reach)
-        .flat_map(|step| [ring[(at + step) % n], ring[(at + n - step) % n]])
-        .cloned()
-        .collect()
+    (1..=reach).flat_map(|step| [ring[(at + step) % n], ring[(at + n - step) % n]]).cloned().collect()
 }
 
 #[cfg(test)]
@@ -78,11 +73,7 @@ mod tests {
                 assert!(!picked.contains(&all[i]));
                 for peer in picked {
                     let j = all.iter().position(|d| d == peer).unwrap();
-                    assert!(
-                        picks[j].contains(&all[i]),
-                        "{n}/{max}: {} picks {peer} but not back",
-                        all[i]
-                    );
+                    assert!(picks[j].contains(&all[i]), "{n}/{max}: {} picks {peer} but not back", all[i]);
                 }
             }
             // Every device reaches every other through the links.

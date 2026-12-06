@@ -56,45 +56,15 @@ pub struct ChunkRead {
 /// Something the engine wants observed, for logs and tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    Indexed {
-        path: String,
-        deleted: bool,
-        sequence: u64,
-    },
-    IndexSent {
-        to: DeviceId,
-        count: usize,
-        full: bool,
-    },
-    ChunkFetched {
-        path: String,
-        hash: Digest,
-        from: DeviceId,
-    },
-    ChunkReused {
-        path: String,
-        count: usize,
-    },
-    Conflict {
-        path: String,
-        copy: Option<String>,
-        winner: DeviceId,
-    },
-    Committed {
-        path: String,
-    },
-    Removed {
-        path: String,
-    },
-    Refused {
-        path: String,
-        reason: String,
-    },
-    Error {
-        op: String,
-        path: Option<String>,
-        error: String,
-    },
+    Indexed { path: String, deleted: bool, sequence: u64 },
+    IndexSent { to: DeviceId, count: usize, full: bool },
+    ChunkFetched { path: String, hash: Digest, from: DeviceId },
+    ChunkReused { path: String, count: usize },
+    Conflict { path: String, copy: Option<String>, winner: DeviceId },
+    Committed { path: String },
+    Removed { path: String },
+    Refused { path: String, reason: String },
+    Error { op: String, path: Option<String>, error: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,22 +264,14 @@ impl Engine {
             return out;
         }
         self.ignore = ignore;
-        let ignored: Vec<String> = self
-            .pulls
-            .keys()
-            .filter(|name| self.ignore.is_ignored(name, false))
-            .cloned()
-            .collect();
+        let ignored: Vec<String> =
+            self.pulls.keys().filter(|name| self.ignore.is_ignored(name, false)).cloned().collect();
         for name in ignored {
             self.cancel_pull(&name, &mut out);
         }
         // A path the old rules ignored may be wanted now: everything peers announced is recorded,
         // so look at all of it again.
-        let every: BTreeSet<String> = self
-            .index
-            .peers()
-            .flat_map(|(_, known)| known.files.keys().cloned())
-            .collect();
+        let every: BTreeSet<String> = self.index.peers().flat_map(|(_, known)| known.files.keys().cloned()).collect();
         self.replan(every, 0, &mut out);
         out
     }
@@ -347,11 +309,7 @@ impl Engine {
                 out.push(Action::Event(Event::Error {
                     op: "index".into(),
                     path: Some(item.name.clone()),
-                    error: format!(
-                        "{} chunks exceed the limit of {}",
-                        item.chunks.len(),
-                        protocol::MAX_FILE_CHUNKS
-                    ),
+                    error: format!("{} chunks exceed the limit of {}", item.chunks.len(), protocol::MAX_FILE_CHUNKS),
                 }));
                 continue;
             }
@@ -423,11 +381,8 @@ impl Engine {
     }
 
     pub fn peer_connected(&mut self, peer: DeviceId) -> Vec<Action> {
-        let (resume_after, resume_epoch) = self
-            .index
-            .peer(&peer)
-            .map(|known| (known.max_sequence, known.epoch))
-            .unwrap_or((0, 0));
+        let (resume_after, resume_epoch) =
+            self.index.peer(&peer).map(|known| (known.max_sequence, known.epoch)).unwrap_or((0, 0));
         self.peers.insert(peer.clone(), Peer::default());
         vec![Action::Send {
             to: peer,
@@ -445,12 +400,7 @@ impl Engine {
     /// The connection to `peer` is gone. Its requests go back to the queue for another source.
     pub fn peer_disconnected(&mut self, peer: &DeviceId) -> Vec<Action> {
         self.peers.remove(peer);
-        let lost: Vec<u64> = self
-            .requests
-            .iter()
-            .filter(|(_, r)| &r.peer == peer)
-            .map(|(id, _)| *id)
-            .collect();
+        let lost: Vec<u64> = self.requests.iter().filter(|(_, r)| &r.peer == peer).map(|(id, _)| *id).collect();
         for id in lost {
             if let Some(request) = self.requests.remove(&id)
                 && let Some(pull) = self.pulls.get_mut(&request.path)
@@ -475,24 +425,9 @@ impl Engine {
             return out;
         }
         match message {
-            Message::Hello {
-                protocol,
-                device,
-                folder,
-                epoch,
-                resume_after,
-                resume_epoch,
-            } => self.on_hello(
-                peer,
-                protocol,
-                &device,
-                &folder,
-                epoch,
-                resume_after,
-                resume_epoch,
-                now_secs,
-                &mut out,
-            ),
+            Message::Hello { protocol, device, folder, epoch, resume_after, resume_epoch } => {
+                self.on_hello(peer, protocol, &device, &folder, epoch, resume_after, resume_epoch, now_secs, &mut out)
+            }
             Message::Index { files, full, last } => self.on_index(peer, files, full, last, now_secs, &mut out),
             Message::ChunkRequest { id, hash } => self.on_chunk_request(peer, id, hash, &mut out),
             Message::ChunkResponse { id, data } => self.on_chunk_response(peer, id, data, &mut out),
@@ -523,10 +458,7 @@ impl Engine {
         match read.purpose {
             ReadPurpose::Serve { peer, id } => {
                 if self.peers.contains_key(&peer) {
-                    out.push(Action::Send {
-                        to: peer,
-                        message: Message::ChunkResponse { id, data },
-                    });
+                    out.push(Action::Send { to: peer, message: Message::ChunkResponse { id, data } });
                 }
             }
             ReadPurpose::Reuse { path, chunk, pull } => {
@@ -567,10 +499,7 @@ impl Engine {
             match outcome {
                 Outcome::Done => {
                     if pull.reused > 0 {
-                        out.push(Action::Event(Event::ChunkReused {
-                            path: path.to_owned(),
-                            count: pull.reused,
-                        }));
+                        out.push(Action::Event(Event::ChunkReused { path: path.to_owned(), count: pull.reused }));
                     }
                     let adopted = self.index.adopt(pull.target).clone();
                     out.push(Action::Event(Event::Committed { path: path.to_owned() }));
@@ -640,10 +569,7 @@ impl Engine {
         };
         if let Some(reason) = refuse {
             self.peers.remove(peer);
-            out.push(Action::Disconnect {
-                peer: peer.clone(),
-                reason,
-            });
+            out.push(Action::Disconnect { peer: peer.clone(), reason });
             return;
         }
         if self.index.peer(peer).is_none_or(|known| known.epoch != epoch) {
@@ -652,16 +578,9 @@ impl Engine {
         }
         let full = resume_epoch != self.index.epoch() || resume_after > self.index.max_sequence() || resume_after == 0;
         let files = self.index.since(if full { 0 } else { resume_after });
-        out.push(Action::Event(Event::IndexSent {
-            to: peer.clone(),
-            count: files.len(),
-            full,
-        }));
+        out.push(Action::Event(Event::IndexSent { to: peer.clone(), count: files.len(), full }));
         for message in protocol::index_batches(files, full) {
-            out.push(Action::Send {
-                to: peer.clone(),
-                message,
-            });
+            out.push(Action::Send { to: peer.clone(), message });
         }
         if let Some(state) = self.peers.get_mut(peer) {
             state.ready = true;
@@ -670,11 +589,7 @@ impl Engine {
         for pull in self.pulls.values_mut() {
             pull.failed.clear();
         }
-        let every: BTreeSet<String> = self
-            .index
-            .peers()
-            .flat_map(|(_, known)| known.files.keys().cloned())
-            .collect();
+        let every: BTreeSet<String> = self.index.peers().flat_map(|(_, known)| known.files.keys().cloned()).collect();
         self.replan(every, now_secs, out);
     }
 
@@ -697,20 +612,14 @@ impl Engine {
         let mut accepted = Vec::new();
         for info in files {
             if let Some(reason) = self.refusal(&info) {
-                out.push(Action::Event(Event::Refused {
-                    path: info.name.clone(),
-                    reason,
-                }));
+                out.push(Action::Event(Event::Refused { path: info.name.clone(), reason }));
                 continue;
             }
             // An ignored entry is still recorded, only never applied (`decide` skips it): the
             // peer's cursor moves past it, so dropping it here would lose it for good if the rules
             // later let it through.
             if self.ignore.is_ignored(&info.name, info.kind == FileKind::Dir) {
-                out.push(Action::Event(Event::Refused {
-                    path: info.name.clone(),
-                    reason: "ignored".into(),
-                }));
+                out.push(Action::Event(Event::Refused { path: info.name.clone(), reason: "ignored".into() }));
             }
             accepted.push(info);
         }
@@ -724,11 +633,8 @@ impl Engine {
         }
         // Fresh source information for chunks: a peer that announces a chunk (under any path) gets
         // another turn for it in every pull that needs it.
-        let announced: BTreeSet<Digest> = accepted
-            .iter()
-            .filter(|info| !info.deleted)
-            .flat_map(|info| info.chunks.iter().copied())
-            .collect();
+        let announced: BTreeSet<Digest> =
+            accepted.iter().filter(|info| !info.deleted).flat_map(|info| info.chunks.iter().copied()).collect();
         if !announced.is_empty() {
             for (name, pull) in &mut self.pulls {
                 let mut refreshed = false;
@@ -776,10 +682,7 @@ impl Engine {
                     hash,
                 }));
             }
-            None => out.push(Action::Send {
-                to: peer.clone(),
-                message: Message::ChunkResponse { id, data: None },
-            }),
+            None => out.push(Action::Send { to: peer.clone(), message: Message::ChunkResponse { id, data: None } }),
         }
     }
 
@@ -849,16 +752,11 @@ impl Engine {
     /// other, the newest. Of concurrent ones, the one the conflict rule picks, so every device
     /// converges on the same version; the others are resolved against it on the next plan.
     fn newest_remote(&self, name: &str) -> Option<FileInfo> {
-        let candidates: Vec<&FileInfo> = self
-            .index
-            .peers()
-            .filter_map(|(_, peer)| peer.files.get(name))
-            .collect();
-        let maximal = candidates.iter().copied().filter(|info| {
-            !candidates
-                .iter()
-                .any(|other| other.version.compare(&info.version) == Causality::Greater)
-        });
+        let candidates: Vec<&FileInfo> = self.index.peers().filter_map(|(_, peer)| peer.files.get(name)).collect();
+        let maximal = candidates
+            .iter()
+            .copied()
+            .filter(|info| !candidates.iter().any(|other| other.version.compare(&info.version) == Causality::Greater));
         maximal
             .reduce(|best, info| {
                 if info.version == best.version {
@@ -950,12 +848,8 @@ impl Engine {
             self.broadcast(vec![adopted], out);
             return;
         }
-        let ours = Side {
-            mtime_ns: local.mtime_ns,
-            device: &local.modified_by,
-            deleted: local.deleted,
-            root: local.root.0,
-        };
+        let ours =
+            Side { mtime_ns: local.mtime_ns, device: &local.modified_by, deleted: local.deleted, root: local.root.0 };
         let theirs = Side {
             mtime_ns: remote.mtime_ns,
             device: &remote.modified_by,
@@ -1002,28 +896,18 @@ impl Engine {
             } else if expect == Expect::Dir {
                 self.deferred_dirs.insert(name, target);
             } else {
-                out.push(Action::Remove {
-                    path: name.clone(),
-                    expect,
-                });
+                out.push(Action::Remove { path: name.clone(), expect });
                 self.pending.insert(name, Pending::Remove(target));
             }
             return;
         }
         if target.kind == FileKind::Dir {
-            out.push(Action::MakeDir {
-                path: name.clone(),
-                expect,
-                conflict_copy,
-            });
+            out.push(Action::MakeDir { path: name.clone(), expect, conflict_copy });
             self.pending.insert(name, Pending::MakeDir(target));
             return;
         }
         let count = target.chunks.len();
-        out.push(Action::Stage {
-            path: name.clone(),
-            size: target.size,
-        });
+        out.push(Action::Stage { path: name.clone(), size: target.size });
         let pull = Pull {
             target,
             expect,
@@ -1046,12 +930,7 @@ impl Engine {
 
     fn cancel_pull(&mut self, name: &str, out: &mut Vec<Action>) {
         self.pulls.remove(name);
-        let stale: Vec<u64> = self
-            .requests
-            .iter()
-            .filter(|(_, r)| r.path == name)
-            .map(|(id, _)| *id)
-            .collect();
+        let stale: Vec<u64> = self.requests.iter().filter(|(_, r)| r.path == name).map(|(id, _)| *id).collect();
         for id in stale {
             if let Some(request) = self.requests.remove(&id)
                 && let Some(state) = self.peers.get_mut(&request.peer)
@@ -1081,23 +960,12 @@ impl Engine {
                     failed: pull.failed.get(&chunk).cloned().unwrap_or_default(),
                 })
             }) {
-                let Next {
-                    chunk,
-                    hash,
-                    root,
-                    pull: pull_id,
-                    reuse,
-                    failed,
-                } = next;
+                let Next { chunk, hash, root, pull: pull_id, reuse, failed } = next;
                 if let Some((local, position)) = self.index.find_chunk(&hash).filter(|_| reuse) {
                     *self.reuse_reads.entry(local.name.clone()).or_insert(0) += 1;
                     let offset = position as u64 * CHUNK_BYTES;
                     out.push(Action::Read(ChunkRead {
-                        purpose: ReadPurpose::Reuse {
-                            path: name.clone(),
-                            chunk,
-                            pull: pull_id,
-                        },
+                        purpose: ReadPurpose::Reuse { path: name.clone(), chunk, pull: pull_id },
                         path: local.name.clone(),
                         offset,
                         len: CHUNK_BYTES.min(local.size - offset),
@@ -1119,19 +987,8 @@ impl Engine {
                 if let Some(state) = self.peers.get_mut(&source) {
                     state.in_flight += 1;
                 }
-                self.requests.insert(
-                    id,
-                    Request {
-                        peer: source.clone(),
-                        path: name.clone(),
-                        chunk,
-                        hash,
-                    },
-                );
-                out.push(Action::Send {
-                    to: source,
-                    message: Message::ChunkRequest { id, hash },
-                });
+                self.requests.insert(id, Request { peer: source.clone(), path: name.clone(), chunk, hash });
+                out.push(Action::Send { to: source, message: Message::ChunkRequest { id, hash } });
             }
         }
     }
@@ -1165,12 +1022,7 @@ impl Engine {
                 .index
                 .peers()
                 .filter(|(device, _)| self.peers.contains_key(*device))
-                .filter(|(_, known)| {
-                    known
-                        .files
-                        .values()
-                        .any(|info| !info.deleted && info.chunks.contains(hash))
-                })
+                .filter(|(_, known)| known.files.values().any(|info| !info.deleted && info.chunks.contains(hash)))
                 .map(|(device, _)| device.clone())
                 .collect();
             best(any)
@@ -1182,11 +1034,7 @@ impl Engine {
         if !pull.missing.remove(&chunk) {
             return;
         }
-        out.push(Action::Write {
-            path: name.to_owned(),
-            offset: chunk as u64 * CHUNK_BYTES,
-            data,
-        });
+        out.push(Action::Write { path: name.to_owned(), offset: chunk as u64 * CHUNK_BYTES, data });
         self.maybe_commit(name, out);
     }
 
@@ -1218,10 +1066,7 @@ impl Engine {
                 let busy = |path: &String| path.starts_with(&prefix);
                 !self.pulls.keys().any(busy)
                     && !self.pending.keys().any(busy)
-                    && !self
-                        .index
-                        .files()
-                        .any(|info| !info.deleted && info.name.starts_with(&prefix))
+                    && !self.index.files().any(|info| !info.deleted && info.name.starts_with(&prefix))
             })
             .cloned()
             .collect();
@@ -1231,10 +1076,7 @@ impl Engine {
             if let Some(target) = self.deferred_dirs.remove(&dir) {
                 // Still the entry to apply? A newer remote entry may have replaced the tombstone, or
                 // a local change since may be concurrent with it: decide again then.
-                if self
-                    .newest_remote(&dir)
-                    .is_some_and(|newest| newest.version != target.version)
-                {
+                if self.newest_remote(&dir).is_some_and(|newest| newest.version != target.version) {
                     continue;
                 }
                 if self
@@ -1245,10 +1087,7 @@ impl Engine {
                     redecide.push(target);
                     continue;
                 }
-                out.push(Action::Remove {
-                    path: dir.clone(),
-                    expect: Expect::Dir,
-                });
+                out.push(Action::Remove { path: dir.clone(), expect: Expect::Dir });
                 self.pending.insert(dir, Pending::Remove(target));
             }
         }
@@ -1263,16 +1102,9 @@ impl Engine {
             if !state.ready {
                 continue;
             }
-            out.push(Action::Event(Event::IndexSent {
-                to: device.clone(),
-                count: files.len(),
-                full: false,
-            }));
+            out.push(Action::Event(Event::IndexSent { to: device.clone(), count: files.len(), full: false }));
             for message in protocol::index_batches(files.clone(), false) {
-                out.push(Action::Send {
-                    to: device.clone(),
-                    message,
-                });
+                out.push(Action::Send { to: device.clone(), message });
             }
         }
     }
@@ -1295,9 +1127,7 @@ pub fn is_safe_path(path: &str) -> bool {
         && !path.starts_with('/')
         && !path.contains('\\')
         && !path.contains('\0')
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 #[cfg(test)]
@@ -1309,17 +1139,7 @@ mod tests {
         for ok in ["a", "a/b.md", "dir/sub/x"] {
             assert!(is_safe_path(ok), "{ok}");
         }
-        for bad in [
-            "",
-            "/etc/passwd",
-            "../x",
-            "a/../b",
-            "a//b",
-            "a/./b",
-            "a\\b",
-            "a\0b",
-            "a/",
-        ] {
+        for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a/./b", "a\\b", "a\0b", "a/"] {
             assert!(!is_safe_path(bad), "{bad:?}");
         }
     }

@@ -172,12 +172,7 @@ impl Index {
     /// Every local entry with a sequence after `after`, in sequence order: the delta a peer that
     /// has seen up to `after` needs.
     pub fn since(&self, after: u64) -> Vec<FileInfo> {
-        let mut changed: Vec<FileInfo> = self
-            .local
-            .values()
-            .filter(|info| info.sequence > after)
-            .cloned()
-            .collect();
+        let mut changed: Vec<FileInfo> = self.local.values().filter(|info| info.sequence > after).cloned().collect();
         changed.sort_by_key(|info| info.sequence);
         changed
     }
@@ -189,13 +184,7 @@ impl Index {
     /// Forget what a peer announced: its index restarted under `epoch`, or it is about to send
     /// its whole index again.
     pub fn reset_peer(&mut self, device: &DeviceId, epoch: u64) {
-        self.peers.insert(
-            device.clone(),
-            PeerIndex {
-                epoch,
-                ..PeerIndex::default()
-            },
-        );
+        self.peers.insert(device.clone(), PeerIndex { epoch, ..PeerIndex::default() });
     }
 
     /// Every peer and what it announced.
@@ -227,11 +216,7 @@ impl Index {
     pub fn holders(&self, name: &str, root: &crate::file::Digest) -> Vec<DeviceId> {
         self.peers
             .iter()
-            .filter(|(_, peer)| {
-                peer.files
-                    .get(name)
-                    .is_some_and(|info| !info.deleted && &info.root == root)
-            })
+            .filter(|(_, peer)| peer.files.get(name).is_some_and(|info| !info.deleted && &info.root == root))
             .map(|(device, _)| device.clone())
             .collect()
     }
@@ -285,10 +270,7 @@ mod tests {
 
         let mut never = file("never-seen", b"", &a);
         never.deleted = true;
-        assert!(
-            index.record_local(never).is_none(),
-            "no tombstone for a path nobody announced"
-        );
+        assert!(index.record_local(never).is_none(), "no tombstone for a path nobody announced");
     }
 
     #[test]

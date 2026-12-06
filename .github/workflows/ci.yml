@@ -1,75 +1,115 @@
-name: CI
+name: ci
 
 on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Same setup as agent-gossip's ci.yml. Every job installs the toolchain and
+# components from rust-toolchain.toml (the one source of truth), so local and
+# CI compile with the same rustc. setup-rust-toolchain also caches the build.
 jobs:
-  check:
-    name: Check
+  fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - run: cargo fmt --all -- --check
 
-      # Reads rust-toolchain.toml — do not duplicate the version here.
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # `--document-private-items`: most items are private, and rustdoc skips their docs otherwise.
+  doc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - run: cargo doc --no-deps --document-private-items
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # A workspace (the CLI and agent-sync) with a few test binaries, so one job, no shards. `two_way`,
+  # `relay_only` and `presence` start real meshes over mDNS, DHT and the public
+  # relay, so they need outbound network. The cap kills a wedged mesh test
+  # while the run still means something.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      # A separate build step, so a compile error reads apart from a test failure.
+      - name: Build test binaries
+        run: cargo test --workspace --no-run
+      # `--no-fail-fast`: one failing binary must not hide the others' results.
+      - name: Run tests
+        run: cargo test --workspace --no-fail-fast
+
+  # The release workflow runs these scripts to rewrite the LICENSE header.
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun test scripts/
+
+  # agent-sync must stay hostable in a browser (agent-share's wasm client).
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: wasm32-unknown-unknown
-          # Keep our own cache step below; this action's default cache keys on the job only.
-          cache: false
+      - run: cargo build -p agent-sync --target wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --all --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --workspace
-
-      # agent-sync must stay hostable in a browser (agent-share's wasm client).
-      - name: agent-sync builds for wasm32
-        run: cargo build -p agent-sync --target wasm32-unknown-unknown
-
+  # Real processes on one machine, driven by Bun (see e2e/README.md). Builds the
+  # release binary from this checkout first.
   e2e:
-    name: E2E
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@v5
         with:
-          cache: false
-
-      - uses: Swatinem/rust-cache@v2
-
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-
       - name: Install
         working-directory: e2e
         run: bun install --frozen-lockfile
-
       - name: Typecheck
         working-directory: e2e
         run: bun run check
-
       - name: Run
         working-directory: e2e
         run: bun run.ts all
-
       - name: Upload failure logs
         if: failure()
         uses: actions/upload-artifact@v4

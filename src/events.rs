@@ -13,12 +13,7 @@ fn sink() -> &'static Option<Mutex<std::fs::File>> {
     static SINK: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
     SINK.get_or_init(|| {
         let path = std::env::var_os(ENV)?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(path)
-            .ok()?;
+        let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path).ok()?;
         // A process killed mid-write leaves a line without its newline; start on a fresh one so
         // our first event is not glued to it.
         if ends_mid_line(&mut file) {
@@ -48,8 +43,5 @@ pub fn emit(ev: &str, fields: Value) {
 }
 
 fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_millis()).unwrap_or(0)
 }

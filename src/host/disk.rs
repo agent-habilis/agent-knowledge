@@ -99,12 +99,7 @@ impl Disk {
     /// chunks without being read again: the index doubles as the stat cache. Hidden entries are
     /// skipped (the engine ignores them anyway), and so are symlinks.
     pub fn scan(&self, index: &Index) -> io::Result<Scan> {
-        let mut scan = Scan {
-            observed: Vec::new(),
-            skipped: Vec::new(),
-            walked: 0,
-            rehashed: 0,
-        };
+        let mut scan = Scan { observed: Vec::new(), skipped: Vec::new(), walked: 0, rehashed: 0 };
         let mut stack = vec![self.root.clone()];
         while let Some(dir) = stack.pop() {
             let entries = match fs::read_dir(&dir) {
@@ -171,10 +166,7 @@ impl Disk {
 
     fn relative(&self, path: &Path) -> Option<String> {
         let rel = path.strip_prefix(&self.root).ok()?;
-        let parts: Vec<&str> = rel
-            .components()
-            .map(|c| c.as_os_str().to_str())
-            .collect::<Option<_>>()?;
+        let parts: Vec<&str> = rel.components().map(|c| c.as_os_str().to_str()).collect::<Option<_>>()?;
         Some(parts.join("/"))
     }
 
@@ -325,11 +317,7 @@ impl Disk {
             return Outcome::Changed;
         }
         if !matches!(expect, Expect::File(_)) {
-            return if fs::create_dir_all(&target).is_ok() {
-                Outcome::Done
-            } else {
-                Outcome::Failed
-            };
+            return if fs::create_dir_all(&target).is_ok() { Outcome::Done } else { Outcome::Failed };
         }
         let parked = self.displaced_path(path);
         if fs::rename(&target, &parked).is_err() {
@@ -374,20 +362,13 @@ impl Disk {
 /// anything: a hard link fails if the name is taken, even if another process takes it between a
 /// check and the move. Returns where the file went.
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<PathBuf> {
-    let name = to
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = to.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let (stem, ext) = match name.rfind('.') {
         Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
         _ => (name.as_str(), ""),
     };
     for n in 0..10_000 {
-        let candidate = if n == 0 {
-            to.to_path_buf()
-        } else {
-            to.with_file_name(format!("{stem}-{n}{ext}"))
-        };
+        let candidate = if n == 0 { to.to_path_buf() } else { to.with_file_name(format!("{stem}-{n}{ext}")) };
         match fs::hard_link(from, &candidate) {
             Ok(()) => {
                 fs::remove_file(from)?;
@@ -423,11 +404,7 @@ pub fn hash_file(path: &Path) -> io::Result<(Vec<Digest>, Digest, u64)> {
         }
     }
     let map = builder.finish();
-    Ok((
-        map.leaves().iter().copied().map(Digest::from).collect(),
-        map.root().into(),
-        map.size(),
-    ))
+    Ok((map.leaves().iter().copied().map(Digest::from).collect(), map.root().into(), map.size()))
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> i128 {
@@ -503,13 +480,7 @@ mod tests {
         disk.write("x.md", 0, b"remote").unwrap();
         assert_eq!(disk.commit("x.md", &Expect::Absent, None, 1, false), Outcome::Changed);
         assert_eq!(
-            disk.commit(
-                "x.md",
-                &Expect::File(local_root),
-                Some("x.copy.md"),
-                1_000_000_000,
-                true
-            ),
+            disk.commit("x.md", &Expect::File(local_root), Some("x.copy.md"), 1_000_000_000, true),
             Outcome::Done
         );
         assert_eq!(fs::read_to_string(dir.path().join("x.md")).unwrap(), "remote");
@@ -541,10 +512,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
         assert!(disk.read_chunk("link/secret", 0, 1).is_none());
         disk.stage("link/new", 1).unwrap();
-        assert_eq!(
-            disk.commit("link/new", &Expect::Absent, None, 0, false),
-            Outcome::Failed
-        );
+        assert_eq!(disk.commit("link/new", &Expect::Absent, None, 0, false), Outcome::Failed);
         assert!(!outside.path().join("new").exists());
     }
 
@@ -558,10 +526,7 @@ mod tests {
         disk.write("x.md", 0, b"remote").unwrap();
         let outcome = disk.commit("x.md", &Expect::File(root), Some("x.copy.md"), 0, false);
         assert_eq!(outcome, Outcome::Done);
-        assert_eq!(
-            fs::read_to_string(dir.path().join("x.copy.md")).unwrap(),
-            "already here"
-        );
+        assert_eq!(fs::read_to_string(dir.path().join("x.copy.md")).unwrap(), "already here");
         assert_eq!(fs::read_to_string(dir.path().join("x.copy-1.md")).unwrap(), "local");
     }
 
@@ -594,10 +559,7 @@ mod tests {
         fs::write(outside.path().join("staging/keep"), "keep").unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join(META_DIR)).unwrap();
         assert!(Disk::open(dir.path().to_path_buf()).is_err());
-        assert!(
-            outside.path().join("staging/keep").exists(),
-            "nothing outside the folder is removed"
-        );
+        assert!(outside.path().join("staging/keep").exists(), "nothing outside the folder is removed");
     }
 
     #[test]
@@ -606,10 +568,7 @@ mod tests {
         fs::write(dir.path().join("x.md"), "local").unwrap();
         let (_, root, _) = hash_file(&dir.path().join("x.md")).unwrap();
         // Nothing staged: the install step cannot happen.
-        assert_eq!(
-            disk.commit("x.md", &Expect::File(root), Some("x.copy.md"), 0, false),
-            Outcome::Failed
-        );
+        assert_eq!(disk.commit("x.md", &Expect::File(root), Some("x.copy.md"), 0, false), Outcome::Failed);
         assert_eq!(fs::read_to_string(dir.path().join("x.md")).unwrap(), "local");
         assert!(!dir.path().join("x.copy.md").exists());
     }

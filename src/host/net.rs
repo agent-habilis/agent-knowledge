@@ -123,11 +123,7 @@ pub async fn drive<T>(
     incoming: mpsc::Sender<T>,
     wrap: impl Fn(Message) -> T,
 ) -> Result<()> {
-    let Link {
-        connection,
-        mut send,
-        mut recv,
-    } = link;
+    let Link { connection, mut send, mut recv } = link;
     let writer = async {
         while let Some((frame, charge)) = outgoing.recv().await {
             send.write_all(&frame).await?;
@@ -193,10 +189,7 @@ mod tests {
         let (_keep, out_b) = mpsc::unbounded_channel::<(Vec<u8>, usize)>();
         tokio::spawn(drive(link_b, out_b, Default::default(), got_tx, |message| message));
         to_b.send((encode(&Message::Ping).unwrap(), 0)).unwrap();
-        let big = Message::ChunkResponse {
-            id: 9,
-            data: Some(vec![7; 200_000]),
-        };
+        let big = Message::ChunkResponse { id: 9, data: Some(vec![7; 200_000]) };
         to_b.send((encode(&big).unwrap(), 0)).unwrap();
         assert_eq!(got_rx.recv().await, Some(Message::Ping));
         assert_eq!(got_rx.recv().await, Some(big));

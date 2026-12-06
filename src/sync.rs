@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_sync::engine::{Action, Engine, Event, Outcome};
+use agent_sync::file::FileKind;
 use agent_sync::ignore::Ignore;
 use agent_sync::model::DeviceId;
 use agent_sync::protocol::{Message, encode};
@@ -30,6 +31,7 @@ use crate::host::disk::Disk;
 use crate::host::net::{self, Link};
 use crate::host::store::Store;
 use crate::host::topology;
+use crate::status::{self, Status};
 use crate::watch::watch;
 
 const MESH_NAME: &str = "agent-knowledge";
@@ -51,14 +53,44 @@ const MAX_CLOCK_AHEAD_MS: u64 = 60_000;
 /// Persisting the index is debounced to this.
 const PERSIST_EVERY: Duration = Duration::from_secs(1);
 
-/// Sync `root` until `shutdown` resolves. With `mesh` `None`, create a new mesh; else join it.
-/// `on_ready` gets the mesh id, which is the hash that `mount` takes.
+/// What to sync, and as whom.
+pub struct Options {
+    /// The folder to keep in sync.
+    pub root: PathBuf,
+    /// The mesh to join, or `None` to create a new one.
+    pub mesh: Option<String>,
+    /// This peer's nickname, or `None` for the mesh to mint a random one.
+    pub nickname: Option<String>,
+    /// Where to keep this memory's [`Status`] for `agent-knowledge status`, or `None` for nowhere.
+    pub status_file: Option<PathBuf>,
+}
+
+/// The mesh is up.
+#[derive(Clone, Debug)]
+pub struct Ready {
+    /// The mesh id, which is the hash that `mount` takes.
+    pub mesh: String,
+    /// This peer's nickname: the one asked for, or the one the mesh minted.
+    pub nick: String,
+}
+
+/// Another peer joined or left the mesh, by nickname.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Presence {
+    Joined(String),
+    Left(String),
+}
+
+/// Sync `options.root` until `shutdown` resolves. With `options.mesh` `None`, create a new mesh;
+/// else join it. `on_ready` gets the mesh id and this peer's nickname; `on_presence` gets each
+/// other peer that joins or leaves.
 pub async fn run(
-    root: PathBuf,
-    mesh: Option<String>,
-    on_ready: impl FnOnce(&str),
+    options: Options,
+    on_ready: impl FnOnce(&Ready),
+    mut on_presence: impl FnMut(Presence),
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
+    let Options { root, mesh, nickname, status_file } = options;
     let root = std::fs::canonicalize(&root).with_context(|| format!("no folder at {}", root.display()))?;
     let disk = Disk::open(root.clone())?;
     let store = Store::new(&disk.meta_dir())?;
@@ -76,13 +108,13 @@ pub async fn run(
     let max_peers = topology::max_peers_from_env().map_err(|error| anyhow!(error))?;
     let options = JoinOptions::default()
         .mesh(mesh)
+        .nick(nickname)
         .name(Some(MESH_NAME.to_owned()))
         .lookup(network.lookups.clone())
         .transport(network.transports());
-    let member = membership::join(&options, sink)
-        .await
-        .map_err(|error| anyhow!("{error}"))?;
-    let mesh_id = wait_ready(&mut mesh_events).await?;
+    let member = membership::join(&options, sink).await.map_err(|error| anyhow!("{error}"))?;
+    let ready = wait_ready(&mut mesh_events).await?;
+    let mesh_id = ready.mesh.clone();
 
     let mut index = store.load(&device)?;
     // An index is scoped to its mesh: on another mesh, the old mesh's peer announcements must not
@@ -94,11 +126,8 @@ pub async fn run(
     }
 
     let endpoint = net::bind(&network.lookup_opts()).await?;
-    emit(
-        "ready",
-        json!({ "mesh": mesh_id, "peer_id": device.as_str(), "root": root.display().to_string() }),
-    );
-    on_ready(&mesh_id);
+    emit("ready", json!({ "mesh": mesh_id, "peer_id": device.as_str(), "root": root.display().to_string() }));
+    on_ready(&ready);
 
     let (inputs, mut input_rx) = mpsc::channel(INPUT_QUEUE);
     let directory = Directory::default();
@@ -121,6 +150,9 @@ pub async fn run(
         published: Value::Null,
         dirty: false,
         failed_writes: BTreeSet::new(),
+        status: Status { mesh: ready.mesh, nick: ready.nick, folder: root.clone(), ..Status::default() },
+        status_file,
+        status_dirty: false,
     };
 
     host.publish_address().await;
@@ -137,6 +169,10 @@ pub async fn run(
             Some(input) = input_rx.recv() => host.input(input),
             Some(event) = mesh_events.recv() => {
                 emit_membership(&event);
+                if let Some(presence) = presence(&event) {
+                    on_presence(presence);
+                    host.write_status().await;
+                }
                 if is_remote_state_change(&event) {
                     host.refresh_directory().await;
                 }
@@ -145,8 +181,13 @@ pub async fn run(
                 host.scan();
                 host.publish_address().await;
                 host.refresh_directory().await;
+                host.write_status().await;
             }
             _ = persist.tick() => host.persist(),
+        }
+        // A synced file shows in `status` right away, not on the next tick.
+        if host.status_dirty {
+            host.write_status().await;
         }
     }
     host.dirty = true;
@@ -162,31 +203,17 @@ pub async fn run(
         host.drop_link(&peer, "shutting down");
     }
     host.endpoint.close().await;
-    let departed = membership::depart(host.member.node)
-        .await
-        .map_err(|error| anyhow!("{error}"));
+    let departed = membership::depart(host.member.node).await.map_err(|error| anyhow!("{error}"));
     emit("stopped", json!({}));
     departed
 }
 
 /// What the network tasks tell the engine task.
 enum Input {
-    Linked {
-        peer: DeviceId,
-        link: Link,
-    },
-    DialFailed {
-        endpoint: EndpointId,
-    },
-    Message {
-        peer: DeviceId,
-        generation: u64,
-        message: Message,
-    },
-    Gone {
-        peer: DeviceId,
-        generation: u64,
-    },
+    Linked { peer: DeviceId, link: Link },
+    DialFailed { endpoint: EndpointId },
+    Message { peer: DeviceId, generation: u64, message: Message },
+    Gone { peer: DeviceId, generation: u64 },
 }
 
 /// The peers the mesh state lists: their sync device and endpoint address. Shared with the accept
@@ -197,9 +224,7 @@ struct Directory(Arc<Mutex<BTreeMap<DeviceId, (EndpointId, EndpointAddr)>>>);
 impl Directory {
     fn device_of(&self, endpoint: EndpointId) -> Option<DeviceId> {
         let map = self.0.lock().ok()?;
-        map.iter()
-            .find(|(_, (id, _))| *id == endpoint)
-            .map(|(device, _)| device.clone())
+        map.iter().find(|(_, (id, _))| *id == endpoint).map(|(device, _)| device.clone())
     }
 
     fn endpoint_of(&self, device: &DeviceId) -> Option<EndpointId> {
@@ -252,6 +277,11 @@ struct Host {
     dirty: bool,
     /// Paths whose staging failed (create or write): their next commit is refused.
     failed_writes: BTreeSet<String>,
+    /// What `agent-knowledge status` shows, kept up to date as the folder syncs.
+    status: Status,
+    status_file: Option<PathBuf>,
+    /// A change the status file does not show yet.
+    status_dirty: bool,
 }
 
 impl Host {
@@ -273,13 +303,52 @@ impl Host {
             emit("scan", json!({ "walked": scan.walked, "rehashed": scan.rehashed }));
         }
         for path in &scan.skipped {
-            emit(
-                "error",
-                json!({ "op": "read", "path": path, "error": "unreadable; left as is" }),
-            );
+            emit("error", json!({ "op": "read", "path": path, "error": "unreadable; left as is" }));
         }
         let actions = self.engine.local_scan(scan.observed, scan.skipped, now_secs());
         self.run(actions);
+    }
+
+    /// Fold an engine event into the status block.
+    fn track(&mut self, event: &Event) {
+        if matches!(
+            event,
+            Event::Indexed { .. } | Event::Committed { .. } | Event::Removed { .. } | Event::Error { .. }
+        ) {
+            self.status_dirty = true;
+        }
+        match event {
+            Event::Indexed { path, deleted, .. } => self.status.record("↑", path, *deleted),
+            Event::Committed { path } => {
+                self.status.record("↓", path, false);
+                self.status.synced_at = Some(status::now());
+            }
+            Event::Removed { path } => {
+                self.status.record("↓", path, true);
+                self.status.synced_at = Some(status::now());
+            }
+            Event::Error { .. } => self.status.failed += 1,
+            _ => {}
+        }
+    }
+
+    /// Refresh the peers and the file totals, then write the status file, if there is one.
+    async fn write_status(&mut self) {
+        self.status_dirty = false;
+        let Some(path) = &self.status_file else { return };
+        if let Ok(roster) = self.member.request(|reply| Request::Inspect(Inspect::Peers { reply })).await
+            && let Ok(roster) = serde_json::from_str::<Value>(&roster)
+        {
+            self.status.peers = status::peers_from_roster(&roster);
+        }
+        let live = self.engine.index().files().filter(|file| !file.deleted && file.kind == FileKind::File);
+        let (files, bytes) = live.fold((0, 0), |(files, bytes), file| (files + 1, bytes + file.size));
+        self.status.files = files;
+        self.status.bytes = bytes;
+        self.status.written_at = status::now();
+        if let Err(error) = self.status.write(path) {
+            eprintln!("{error:#}");
+        }
     }
 
     fn input(&mut self, input: Input) {
@@ -341,11 +410,7 @@ impl Host {
             Input::DialFailed { endpoint } => {
                 self.dialing.remove(&endpoint);
             }
-            Input::Message {
-                peer,
-                generation,
-                message,
-            } => {
+            Input::Message { peer, generation, message } => {
                 if self.links.get(&peer).is_some_and(|link| link.generation == generation) {
                     let actions = self.engine.message(&peer, message, now_secs());
                     self.run(actions);
@@ -424,10 +489,7 @@ impl Host {
             Action::Stage { path, size } => {
                 self.failed_writes.remove(&path);
                 if let Err(error) = self.disk.stage(&path, size) {
-                    emit(
-                        "error",
-                        json!({ "op": "stage", "path": path, "error": error.to_string() }),
-                    );
+                    emit("error", json!({ "op": "stage", "path": path, "error": error.to_string() }));
                     // The engine's contract: the next commit of this path must fail.
                     self.failed_writes.insert(path);
                 }
@@ -435,35 +497,21 @@ impl Host {
             }
             Action::Write { path, offset, data } => {
                 if let Err(error) = self.disk.write(&path, offset, &data) {
-                    emit(
-                        "error",
-                        json!({ "op": "write", "path": path, "error": error.to_string() }),
-                    );
+                    emit("error", json!({ "op": "write", "path": path, "error": error.to_string() }));
                     self.failed_writes.insert(path);
                 }
                 vec![]
             }
-            Action::Commit {
-                path,
-                expect,
-                conflict_copy,
-                mtime_ns,
-                executable,
-            } => {
+            Action::Commit { path, expect, conflict_copy, mtime_ns, executable } => {
                 let outcome = if self.failed_writes.remove(&path) {
                     self.disk.unstage(&path);
                     Outcome::Failed
                 } else {
-                    self.disk
-                        .commit(&path, &expect, conflict_copy.as_deref(), mtime_ns, executable)
+                    self.disk.commit(&path, &expect, conflict_copy.as_deref(), mtime_ns, executable)
                 };
                 self.engine.done(&path, outcome, now)
             }
-            Action::MakeDir {
-                path,
-                expect,
-                conflict_copy,
-            } => {
+            Action::MakeDir { path, expect, conflict_copy } => {
                 let outcome = self.disk.make_dir(&path, &expect, conflict_copy.as_deref());
                 self.engine.done(&path, outcome, now)
             }
@@ -480,6 +528,7 @@ impl Host {
                 vec![]
             }
             Action::Event(event) => {
+                self.track(&event);
                 report(&event);
                 vec![]
             }
@@ -513,10 +562,7 @@ impl Host {
         let mut stamped = entry.clone();
         stamped["at"] = json!(now_millis());
         let merge = json!({ "sync": stamped });
-        let sent = self
-            .member
-            .request(|reply| Request::Messaging(Messaging::StateMerge { merge, reply }))
-            .await;
+        let sent = self.member.request(|reply| Request::Messaging(Messaging::StateMerge { merge, reply })).await;
         match sent {
             Ok(Ok(())) => self.published = entry,
             // A refused write (rate limit) is retried on the next tick.
@@ -528,11 +574,7 @@ impl Host {
     /// Read every member's sync entry from the mesh state, close links the mesh no longer lists,
     /// and dial the peers we should dial.
     async fn refresh_directory(&mut self) {
-        let Ok(text) = self
-            .member
-            .request(|reply| Request::Inspect(Inspect::StateJson { reply }))
-            .await
-        else {
+        let Ok(text) = self.member.request(|reply| Request::Inspect(Inspect::StateJson { reply })).await else {
             return;
         };
         let Ok(document) = serde_json::from_str::<Value>(&text) else {
@@ -558,12 +600,7 @@ impl Host {
                 newest.insert(device, (at, address));
             }
         }
-        self.directory.replace(
-            newest
-                .into_iter()
-                .map(|(device, (_, address))| (device, address))
-                .collect(),
-        );
+        self.directory.replace(newest.into_iter().map(|(device, (_, address))| (device, address)).collect());
         // A link is kept only while the mesh lists its peer at its endpoint: a peer that left,
         // or that came back on a new endpoint, is dropped. So is one that is no longer a ring
         // neighbor, after devices joined.
@@ -652,28 +689,20 @@ fn load_ignore(disk: &Disk) -> Option<Ignore> {
 /// Log an engine event to stderr and the event file, under the names the e2e suite reads.
 fn report(event: &Event) {
     let (name, fields) = match event {
-        Event::Indexed {
-            path,
-            deleted,
-            sequence,
-        } => {
+        Event::Indexed { path, deleted, sequence } => {
             eprintln!("↑ {}{path}", if *deleted { "deleted " } else { "" });
             ("indexed", json!({ "path": path, "deleted": deleted, "seq": sequence }))
         }
         Event::IndexSent { to, count, full } => {
             ("index_sent", json!({ "to": to.as_str(), "count": count, "full": full }))
         }
-        Event::ChunkFetched { path, hash, from } => (
-            "chunk_fetched",
-            json!({ "path": path, "hash": hash.to_hex(), "from": from.as_str() }),
-        ),
+        Event::ChunkFetched { path, hash, from } => {
+            ("chunk_fetched", json!({ "path": path, "hash": hash.to_hex(), "from": from.as_str() }))
+        }
         Event::ChunkReused { path, count } => ("chunk_reused", json!({ "path": path, "count": count })),
         Event::Conflict { path, copy, winner } => {
             eprintln!("conflict on {path}: {winner} wins, copy {copy:?}");
-            (
-                "conflict",
-                json!({ "path": path, "copy": copy, "winner": winner.as_str() }),
-            )
+            ("conflict", json!({ "path": path, "copy": copy, "winner": winner.as_str() }))
         }
         Event::Committed { path } => {
             eprintln!("↓ {path}");
@@ -719,20 +748,14 @@ struct Network {
 impl Network {
     fn from_env() -> Result<Self> {
         let Ok(spec) = std::env::var("AGENT_KNOWLEDGE_LOOKUP") else {
-            return Ok(Self {
-                lookups: vec![Lookup::Mdns, Lookup::Dht, Lookup::Relay],
-            });
+            return Ok(Self { lookups: vec![Lookup::Mdns, Lookup::Dht, Lookup::Relay] });
         };
         if spec.trim() == "loopback" {
             return Ok(Self { lookups: Vec::new() });
         }
         let lookups = spec
             .split(',')
-            .map(|name| {
-                name.trim()
-                    .parse::<Lookup>()
-                    .map_err(|error| anyhow!("AGENT_KNOWLEDGE_LOOKUP: {error}"))
-            })
+            .map(|name| name.trim().parse::<Lookup>().map_err(|error| anyhow!("AGENT_KNOWLEDGE_LOOKUP: {error}")))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self { lookups })
     }
@@ -745,12 +768,7 @@ impl Network {
     /// punch fails find each other through the relay but never link, because the relay is kept
     /// for lookup alone. `Relay` as a transport needs `Relay` as a lookup.
     fn transports(&self) -> Vec<Transport> {
-        let mut transports = vec![
-            Transport::Udp,
-            Transport::WebRtc,
-            Transport::Multihop,
-            Transport::Gossip,
-        ];
+        let mut transports = vec![Transport::Udp, Transport::WebRtc, Transport::Multihop, Transport::Gossip];
         if self.has_relay() {
             transports.push(Transport::Relay);
         }
@@ -758,14 +776,8 @@ impl Network {
     }
 
     fn lookup_opts(&self) -> LookupOpts {
-        let relay = if self.has_relay() {
-            RelayChoice::Pinned
-        } else {
-            RelayChoice::Disabled
-        };
-        LookupOpts::new(relay)
-            .mdns(self.lookups.contains(&Lookup::Mdns))
-            .dht(self.lookups.contains(&Lookup::Dht))
+        let relay = if self.has_relay() { RelayChoice::Pinned } else { RelayChoice::Disabled };
+        LookupOpts::new(relay).mdns(self.lookups.contains(&Lookup::Mdns)).dht(self.lookups.contains(&Lookup::Dht))
     }
 }
 
@@ -781,17 +793,31 @@ fn emit_membership(event: &str) {
     }
 }
 
-async fn wait_ready(events: &mut mpsc::UnboundedReceiver<String>) -> Result<String> {
+/// Wait for the membership `ready` event and return the mesh id and this peer's nick.
+/// Fails if the mesh stops first or the event lacks either field.
+async fn wait_ready(events: &mut mpsc::UnboundedReceiver<String>) -> Result<Ready> {
     while let Some(event) = events.recv().await {
         let event: Value = serde_json::from_str(&event)?;
         if event["kind"] == "ready" {
-            return event["mesh"]
-                .as_str()
-                .map(str::to_owned)
-                .context("ready event without a mesh id");
+            let field = |name: &str| {
+                event[name].as_str().map(str::to_owned).with_context(|| format!("ready event without a {name}"))
+            };
+            return Ok(Ready { mesh: field("mesh")?, nick: field("nick")? });
         }
     }
     bail!("the mesh stopped before it was ready")
+}
+
+/// A `joined` or `left` event as a [`Presence`]. Every other kind, `quiet` and `returned`
+/// included, is `None`.
+fn presence(event: &str) -> Option<Presence> {
+    let event: Value = serde_json::from_str(event).ok()?;
+    let presence = match event["kind"].as_str()? {
+        "joined" => Presence::Joined,
+        "left" => Presence::Left,
+        _ => return None,
+    };
+    Some(presence(event["nick"].as_str()?.to_owned()))
 }
 
 fn is_remote_state_change(event: &str) -> bool {

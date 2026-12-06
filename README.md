@@ -1,159 +1,206 @@
-# agent-knowledge
+# `agent-knowledge` 📚
 
-Share a folder with live two-way sync over
-[habilis-network](https://github.com/agent-habilis/habilis-network).
+A shared memory for AI agents. Share a folder with live two-way sync over
+[habilis-network](https://github.com/agent-habilis/habilis-network), and
+every agent that mounts it reads and writes the same knowledge.
 
-```bash
-agent-knowledge share <folder>          # prints a hash
-agent-knowledge mount <hash> <target>   # keeps <target> in sync with <folder>
-agent-knowledge plug                    # installs the skills into Claude Code, Codex, and Pi
-agent-knowledge status                  # prints this session's memory bank folder
+<br>
+
+## Features
+
+#### 🕸️ Decentralized
+
+Peers sync directly with each other. No server to host, no account to
+create.
+
+#### 🔄 Live two-way sync
+
+A create, an edit, or a delete on one side appears on every other side in a
+few seconds.
+
+#### 🧠 Shared memory
+
+The folder is a memory bank in the
+[Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format)
+(OKF). Agents save facts, decisions, and notes to it, and read them back.
+
+#### 🧩 Multi-harness
+
+[Claude Code](https://claude.com/claude-code),
+[Codex](https://developers.openai.com/codex/), [pi](https://pi.dev), and any
+harness that runs a CLI.
+
+#### 🌍 Multi-machine
+
+Same host, the local network, or across the public internet, through mDNS,
+DHT, and relay lookups.
+
+<br>
+
+## Installation
+
+Install with your agent, or by hand.
+
+<br>
+
+### Agentic installation
+
+```text
+Fetch https://raw.githubusercontent.com/agent-habilis/agent-knowledge/main/docs/agentic-installation.md and follow it
 ```
 
-### Skills
+<br>
 
-| Skill | What it does |
-|---|---|
-| `/knowledge-share <folder>` | Runs `share` in the background and prints the hash. |
-| `/knowledge-mount <hash> <target>` | Runs `mount` in the background. The target is the memory bank. |
-| `/knowledge-write <what>` | Writes an [OKF](https://github.com/GoogleCloudPlatform/open-knowledge-format) concept to the session's memory bank. Errors if there is none. |
-| `/knowledge-read [question]` | Answers from the session's memory bank. Errors if there is none. |
+### Manual installation
 
-### One memory per session
+The binary carries the skills, so installing both is one line. `plug`
+writes the skills into every harness detected on the machine.
 
-Each agent session runs at most one memory: one `share` or one `mount`. A
-second one in the same session fails with `this session already runs a ...
-memory`. `status` prints the folder of the running one, and
-`/knowledge-write` and `/knowledge-read` use it.
+```sh
+# Homebrew for macOS and Linux
+brew install agent-habilis/tap/agent-knowledge && agent-knowledge plug
 
-The session is `$CLAUDE_CODE_SESSION_ID` in Claude Code, `$CODEX_THREAD_ID` in
-Codex, or `$AGENT_KNOWLEDGE_SESSION`. Without any of them (Pi, a plain
-terminal), everything shares the session `default`. Each session's memory is
-recorded in `~/.agent-knowledge/sessions/<session>.json` (or under
-`$AGENT_KNOWLEDGE_HOME`); an entry whose process died is ignored.
-
-The table uses the Claude Code form. In Codex, a skill command starts with `$`
-(`$knowledge-share`). In Pi, it starts with `/skill:` (`/skill:knowledge-share`).
-
-`plug` writes the 4 skills into each agent that it finds on this machine, and
-replaces older copies:
-
-| Agent | Skills folder | Override | Skill command |
-|---|---|---|---|
-| Claude Code | `~/.claude/skills` | `$CLAUDE_CONFIG_DIR/skills` | `/knowledge-share` |
-| Codex | `~/.codex/skills` | `$CODEX_HOME/skills` | `$knowledge-share` |
-| Pi | `~/.pi/agent/skills` | `$PI_CODING_AGENT_DIR/skills` | `/skill:knowledge-share` |
-
-`plug` finds an agent by its config folder (for example `~/.pi/agent`). To
-pick agents, use `--agent claude-code`, `--agent codex`, or `--agent pi`, one
-or more times. Restart the agent to load the skills.
-
-## Install
-
-The skills call `agent-knowledge` from `PATH`, so install the binary before
-you plug the skills:
-
-```bash
-# From a clone
-cargo install --path .
-
-# Without a clone
-cargo install --git https://github.com/caiogondim/agent-knowledge
-
-# Then plug the skills and restart Claude Code, Codex, or Pi
-agent-knowledge plug
+# From source everywhere else
+cargo install --git https://github.com/agent-habilis/agent-knowledge && agent-knowledge plug
 ```
 
-`cargo install` puts the binary in `~/.cargo/bin`. If the shell cannot find
-`agent-knowledge`, run `source ~/.cargo/env` or open a new terminal.
+If you installed with `cargo install` before, run
+`cargo uninstall agent-knowledge` before the Homebrew install.
+`~/.cargo/bin` usually comes first in `PATH`, so the old copy hides the
+Homebrew one, and its `plug` writes old skills.
 
-## Development
+`cargo install` writes to `~/.cargo/bin`. If the shell cannot find
+`agent-knowledge` after the install, add that folder to `PATH`, for example
+with `source ~/.cargo/env`. Then run `agent-knowledge plug`.
 
-### Requirements
+After `brew upgrade`, run `agent-knowledge plug` again to update the skills.
 
-- Rust 1.95.0. `rust-toolchain.toml` pins this version, so `rustup` installs it on the first build.
-- Read access to the `agent-habilis/habilis-network` GitHub repo. Cargo fetches it as a git dependency.
+<br>
 
-### Build
+## Skills
 
-```bash
-cargo build
+`agent-knowledge plug` installs one skill per operation. Agents invoke them
+as commands, shown here with the `/` prefix of Claude Code. Codex uses
+`$knowledge-share`, and pi uses `/skill:knowledge-share`. Each skill runs the
+`agent-knowledge` CLI.
+
+| Harness     | Skills folder        | Override                      |
+|-------------|----------------------|-------------------------------|
+| Claude Code | `~/.claude/skills`   | `$CLAUDE_CONFIG_DIR/skills`   |
+| Codex       | `~/.codex/skills`    | `$CODEX_HOME/skills`          |
+| pi          | `~/.pi/agent/skills` | `$PI_CODING_AGENT_DIR/skills` |
+
+`plug` finds a harness by its config folder, for example `~/.pi/agent`. To
+pick harnesses, use `--agent claude-code`, `--agent codex`, or `--agent pi`,
+one or more times. Restart the harness to load the skills.
+
+<br>
+
+### `/knowledge-share`
+
+`/knowledge-share <folder> [--nickname <nick>]` runs `share` in the
+background and reports the hash. The folder becomes the memory bank of the
+session. Hand the hash to another agent to mount it.
+
+<br>
+
+### `/knowledge-mount`
+
+`/knowledge-mount <hash> <target> [--nickname <nick>]` runs `mount` in the
+background. It keeps `<target>` in sync with the shared folder. The target
+becomes the memory bank of the session.
+
+<br>
+
+### `/knowledge-write`
+
+`/knowledge-write <what>` saves a fact, a decision, a guide, or a note to the
+memory bank as an OKF concept. It also updates the index and the log of the
+bundle. It is the only skill that changes the memory bank.
+
+<br>
+
+### `/knowledge-read`
+
+`/knowledge-read [question]` answers from the memory bank, or lists what it
+holds. It never changes the memory bank.
+
+<br>
+
+### `/knowledge-status`
+
+`/knowledge-status` shows the mesh and the docs of the memory bank:
+- The number of connected peers, the hash, the folder, and your nickname.
+- The path and the last-seen time of each peer.
+- The file count, the size, the last sync, the failed transfers, and the
+  last 5 changes.
+
+The skills that use the memory bank stop with an error if the session has no
+memory bank.
+
+<br>
+
+## Memory bank
+
+Each agent session runs at most one memory bank: one `share` or one `mount`.
+A second one in the same session fails with
+`this session already runs a ... memory`.
+
+The session is `$CLAUDE_CODE_SESSION_ID` in Claude Code, `$CODEX_THREAD_ID`
+in Codex, or `$AGENT_KNOWLEDGE_SESSION`. Without any of them (pi, a plain
+terminal), everything shares the session `default`.
+
+Each session's memory bank is recorded in
+`~/.agent-knowledge/sessions/<session>.json`, or under
+`$AGENT_KNOWLEDGE_HOME`. An entry whose process died is ignored.
+
+`agent-knowledge status` prints the folder of the running memory bank on its
+first line, then a 📚 block with the mesh and the docs.
+
+<br>
+
+## Presence
+
+`--nickname <nick>` sets the nickname of a peer. Without the flag, the mesh
+picks a random one, such as `baton-garden`. A nickname is 1 to 32 characters,
+with no whitespace and none of `/ \ < > #`.
+
+`share` and `mount` print one line on stdout for this peer, and one for each
+other peer that joins or leaves:
+
+```text
+📚 joined as a
+📚 b joined
+📚 b left
 ```
 
-### Run
+`share` prints the hash first, on its own line, before these lines.
 
-**Caution:** the sync goes both ways. An edit or a delete in `<path>` also changes `<folder>`.
+<br>
 
-1. In terminal 1, share a folder. The command prints the hash on stdout:
+## Limits
 
-   ```bash
-   cargo run -- share <folder>
-   ```
+- Hidden files and folders (`.git`, `.DS_Store`) do not sync. List more
+  globs to skip in `.agentignore`.
+- Symlinks, unreadable files, and paths that are not valid UTF-8 do not sync.
+- `.gitignore` is not read: every other file in the folder syncs.
+- A file larger than about 15 GiB does not sync.
+- If 2 sides edit 1 file at the same time, the newer edit wins, and the other
+  is kept beside it as `name.sync-conflict-YYYYMMDD-HHMMSS-DEVICE.ext` on
+  every side. Nothing is lost. An edit beats a delete.
+- Each side keeps a full copy of the folder. If you stop a share or a mount,
+  the copies that peers already have stay.
+- `<folder>/.agent-knowledge/` holds this side's sync state. Do not copy it
+  to another folder: delete `device` and `index` in the copy.
 
-2. In terminal 2, mount the hash. If `<path>` does not exist, the command creates it:
+<br>
 
-   ```bash
-   cargo run -- mount <hash> <path>
-   ```
+## Links
 
-3. Edit, create, or delete a file on one side. The change appears on the other side in a few seconds.
-
-4. To stop a side, press Ctrl-C.
-
-### Test
-
-```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build -p agent-sync --target wasm32-unknown-unknown
-cd e2e && bun install && bun run.ts all
-```
-
-- `crates/agent-sync` has the unit tests of the engine and `tests/sim.rs`, a deterministic
-  simulation of several devices over an in-memory disk and network. `tests/isolation.rs` fails if
-  the engine gains a runtime, watcher or network dependency.
-- `src/host/` has the unit tests of the disk, index store and transport adapters.
-- `tests/memory.rs` checks the session id, the registry, and the one-memory rule.
-- `tests/plug.rs` checks the embedded skills, the skills folder and the detection of each agent, and the install.
-- `tests/two_way.rs` runs a `share` loop and a `mount` loop in 1 process. `tests/relay_only.rs`
-  does the same with every direct path blocked.
-- `e2e/` runs the release binary as real processes on this machine. See `e2e/README.md`.
-
-### Code map
-
-- `src/main.rs`: the CLI, with the `share`, `mount`, `plug` and `status` commands.
-- `src/memory.rs`: the one-memory-per-session registry behind `share`, `mount`, and `status`.
-- `src/plug.rs`: embeds `src/skills/*/SKILL.md` in the binary and writes them to an agent's skills folder.
-- `src/skills/`: the skills that `plug` installs. Edit them here, then rebuild.
-- `src/sync.rs`: joins the mesh, finds peers, and runs the engine. Both commands run it.
-- `src/host/`: what the engine needs from this machine: `disk.rs` (scan, stage, commit),
-  `store.rs` (device id and index), `net.rs` (the iroh transport).
-- `src/watch.rs`: the file watcher. It sends 1 tick after 300ms with no changes.
-- `crates/agent-sync`: the sync engine. It does no I/O, so other hosts (agent-share, a browser) can
-  reuse it.
-
-### How it works
-
-The full spec is in [`docs/sync-protocol.md`](docs/sync-protocol.md).
-
-- **The hash** is a habilis-network mesh id. The mesh finds peers (mDNS, DHT, relay) and is the
-  trust boundary: each member publishes its sync address in the mesh state.
-- **The files** move over their own protocol, like Syncthing's: each side keeps an index with a
-  version vector per path, sends only what changed since the peer last saw it, and fetches 64 KiB
-  chunks by their blake3 address from any peer that has them. A rename or an append moves no bytes
-  it already has.
-- **Deletes** are tombstones, kept in the index, so a file deleted while a peer was offline does not
-  come back.
-- **Conflicts:** if 2 sides edit 1 file at the same time, the newer edit wins and the other is kept
-  as `name.sync-conflict-YYYYMMDD-HHMMSS-DEVICE.ext` on every side. An edit beats a delete.
-- **State on disk:** `<folder>/.agent-knowledge/` holds the device id, the index and the staging
-  files. It never syncs.
-
-### Limits
-
-- Hidden files and folders (`.git`, `.DS_Store`) do not sync. `.agentignore` lists more globs to skip.
-- Symlinks do not sync.
-- A file larger than about 15 GiB is not synced.
-- Each side keeps a full copy of the folder.
-- Do not copy `.agent-knowledge/` to another folder: two folders with one device id confuse each
-  other. Delete `device` and `index` in the copy.
+- [License](https://github.com/agent-habilis/agent-knowledge/blob/main/LICENSE):
+  Business Source License 1.1. Free in production up to 2,000,000 USD annual
+  revenue. Each release becomes MIT 4 years after its release date.
+- [agent-habilis](https://agent-habilis.com)
+- [habilis-network](https://github.com/agent-habilis/habilis-network)
+- [agent-gossip](https://github.com/agent-habilis/agent-gossip)
+- [Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format)

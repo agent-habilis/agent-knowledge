@@ -117,9 +117,7 @@ pub fn index_batches(files: Vec<FileInfo>, full: bool) -> Vec<Message> {
     let mut batch = Vec::new();
     let mut batch_bytes = 0;
     for info in files {
-        let size = postcard::to_allocvec(&info)
-            .map(|bytes| bytes.len())
-            .unwrap_or(INDEX_BATCH_BYTES);
+        let size = postcard::to_allocvec(&info).map(|bytes| bytes.len()).unwrap_or(INDEX_BATCH_BYTES);
         if !batch.is_empty() && batch_bytes + size + ENVELOPE_BYTES > INDEX_BATCH_BYTES {
             batches.push(std::mem::take(&mut batch));
             batch_bytes = 0;
@@ -132,11 +130,7 @@ pub fn index_batches(files: Vec<FileInfo>, full: bool) -> Vec<Message> {
     batches
         .into_iter()
         .enumerate()
-        .map(|(position, files)| Message::Index {
-            files,
-            full,
-            last: position + 1 == count,
-        })
+        .map(|(position, files)| Message::Index { files, full, last: position + 1 == count })
         .collect()
 }
 
@@ -205,19 +199,9 @@ mod tests {
                 resume_after: 7,
                 resume_epoch: 4,
             },
-            Message::Index {
-                files: vec![file("x", b"hello", &a)],
-                full: true,
-                last: true,
-            },
-            Message::ChunkRequest {
-                id: 1,
-                hash: Digest([9; 32]),
-            },
-            Message::ChunkResponse {
-                id: 1,
-                data: Some(vec![1, 2, 3]),
-            },
+            Message::Index { files: vec![file("x", b"hello", &a)], full: true, last: true },
+            Message::ChunkRequest { id: 1, hash: Digest([9; 32]) },
+            Message::ChunkResponse { id: 1, data: Some(vec![1, 2, 3]) },
             Message::ChunkResponse { id: 2, data: None },
             Message::Ping,
             Message::Close { reason: "bye".into() },
@@ -230,11 +214,7 @@ mod tests {
     #[test]
     fn decoder_reassembles_split_and_joined_frames() {
         let one = encode(&Message::Ping).unwrap();
-        let two = encode(&Message::ChunkResponse {
-            id: 3,
-            data: Some(vec![7; 70_000]),
-        })
-        .unwrap();
+        let two = encode(&Message::ChunkResponse { id: 3, data: Some(vec![7; 70_000]) }).unwrap();
         let stream: Vec<u8> = one.iter().chain(two.iter()).copied().collect();
 
         let mut decoder = Decoder::new();
@@ -264,22 +244,15 @@ mod tests {
     #[test]
     fn index_batches_split_a_large_index_and_mark_the_last() {
         let a = dev("a");
-        let files: Vec<_> = (0..10_000)
-            .map(|i| file(&format!("d/f{i:04}.md"), format!("{i}").as_bytes(), &a))
-            .collect();
+        let files: Vec<_> =
+            (0..10_000).map(|i| file(&format!("d/f{i:04}.md"), format!("{i}").as_bytes(), &a)).collect();
         let batches = index_batches(files, true);
         assert!(batches.len() > 1, "10,000 entries need more than one batch");
         let mut total = 0;
         for (position, batch) in batches.iter().enumerate() {
             let frame = encode(batch).unwrap();
-            assert!(
-                frame.len() <= INDEX_BATCH_BYTES + 4096,
-                "batch {position} is {} bytes",
-                frame.len()
-            );
-            let Message::Index { files, full, last } = batch else {
-                panic!("not an index")
-            };
+            assert!(frame.len() <= INDEX_BATCH_BYTES + 4096, "batch {position} is {} bytes", frame.len());
+            let Message::Index { files, full, last } = batch else { panic!("not an index") };
             assert!(full);
             assert_eq!(*last, position + 1 == batches.len());
             total += files.len();
@@ -299,13 +272,6 @@ mod tests {
 
     #[test]
     fn an_empty_index_is_one_last_batch() {
-        assert_eq!(
-            index_batches(Vec::new(), false),
-            vec![Message::Index {
-                files: vec![],
-                full: false,
-                last: true
-            }]
-        );
+        assert_eq!(index_batches(Vec::new(), false), vec![Message::Index { files: vec![], full: false, last: true }]);
     }
 }

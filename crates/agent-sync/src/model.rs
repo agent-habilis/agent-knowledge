@@ -16,9 +16,7 @@ impl DeviceId {
     pub fn new(id: impl Into<String>) -> Option<Self> {
         let id = id.into();
         let valid = !id.is_empty()
-            && id
-                .chars()
-                .all(|c| !c.is_whitespace() && !c.is_control() && !matches!(c, '/' | '\\' | '.'));
+            && id.chars().all(|c| !c.is_whitespace() && !c.is_control() && !matches!(c, '/' | '\\' | '.'));
         valid.then_some(Self(id))
     }
 
@@ -124,9 +122,7 @@ impl VersionVector {
 
 impl FromIterator<(DeviceId, u64)> for VersionVector {
     fn from_iter<I: IntoIterator<Item = (DeviceId, u64)>>(counters: I) -> Self {
-        Self {
-            counters: counters.into_iter().filter(|(_, counter)| *counter > 0).collect(),
-        }
+        Self { counters: counters.into_iter().filter(|(_, counter)| *counter > 0).collect() }
     }
 }
 

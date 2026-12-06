@@ -119,10 +119,7 @@ pub(crate) mod tests {
         assert!(info.chunk_map().is_none(), "a forged root is refused");
         info = file("x", &bytes, &device);
         info.size += 1;
-        assert!(
-            info.chunk_map().is_none(),
-            "a size that does not match the row is refused"
-        );
+        assert!(info.chunk_map().is_none(), "a size that does not match the row is refused");
     }
 
     #[test]

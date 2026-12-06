@@ -87,14 +87,7 @@ fn civil_utc(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let (hour, minute, second) = (secs / 3_600, secs % 3_600 / 60, secs % 60);
     // Every value is in range by construction.
     let small = |value: i64| u32::try_from(value).unwrap_or(0);
-    (
-        year,
-        small(month),
-        small(day),
-        small(hour),
-        small(minute),
-        small(second),
-    )
+    (year, small(month), small(day), small(hour), small(minute), small(second))
 }
 
 #[cfg(test)]
@@ -106,25 +99,14 @@ mod tests {
     }
 
     fn side(mtime_ns: i128, device: &DeviceId, deleted: bool) -> Side<'_> {
-        Side {
-            mtime_ns,
-            device,
-            deleted,
-            root: [0; 32],
-        }
+        Side { mtime_ns, device, deleted, root: [0; 32] }
     }
 
     #[test]
     fn same_device_and_mtime_breaks_on_the_root() {
         let a = dev("a");
-        let left = Side {
-            root: [1; 32],
-            ..side(5, &a, false)
-        };
-        let right = Side {
-            root: [2; 32],
-            ..side(5, &a, false)
-        };
+        let left = Side { root: [1; 32], ..side(5, &a, false) };
+        let right = Side { root: [2; 32], ..side(5, &a, false) };
         assert_eq!(winner(&left, &right), Winner::Right);
         assert_eq!(winner(&right, &left), Winner::Left, "both sides agree");
     }
@@ -160,22 +142,13 @@ mod tests {
         let loser = dev("CHARGEDUSK9");
         // 2026-12-05 15:35:39 UTC
         let t = 1_796_484_939;
-        assert_eq!(
-            copy_path("x.md", t, &loser),
-            "x.sync-conflict-20261205-153539-CHARGED.md"
-        );
+        assert_eq!(copy_path("x.md", t, &loser), "x.sync-conflict-20261205-153539-CHARGED.md");
         assert_eq!(
             copy_path("notes/2026/a.tar.gz", t, &loser),
             "notes/2026/a.tar.sync-conflict-20261205-153539-CHARGED.gz"
         );
-        assert_eq!(
-            copy_path("Makefile", t, &loser),
-            "Makefile.sync-conflict-20261205-153539-CHARGED"
-        );
-        assert_eq!(
-            copy_path("d/.env", t, &loser),
-            "d/.env.sync-conflict-20261205-153539-CHARGED"
-        );
+        assert_eq!(copy_path("Makefile", t, &loser), "Makefile.sync-conflict-20261205-153539-CHARGED");
+        assert_eq!(copy_path("d/.env", t, &loser), "d/.env.sync-conflict-20261205-153539-CHARGED");
     }
 
     #[test]

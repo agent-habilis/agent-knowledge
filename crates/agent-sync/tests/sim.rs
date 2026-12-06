@@ -33,9 +33,7 @@ struct Disk {
 
 impl Disk {
     fn root_of(&self, path: &str) -> Option<Digest> {
-        self.files
-            .get(path)
-            .map(|file| ChunkMap::build(&file.bytes).root().into())
+        self.files.get(path).map(|file| ChunkMap::build(&file.bytes).root().into())
     }
 
     fn matches(&self, path: &str, expect: &Expect) -> bool {
@@ -48,10 +46,7 @@ impl Disk {
 
     fn has_children(&self, dir: &str) -> bool {
         let prefix = format!("{dir}/");
-        self.files
-            .keys()
-            .chain(self.dirs.iter())
-            .any(|path| path.starts_with(&prefix))
+        self.files.keys().chain(self.dirs.iter()).any(|path| path.starts_with(&prefix))
     }
 
     /// Create every parent dir of `path`, as a host's `create_dir_all` would.
@@ -179,11 +174,7 @@ struct Sim {
 
 impl Sim {
     fn new(names: &[&str]) -> Self {
-        let devices = names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| Device::new(name, 100 + i as u64))
-            .collect();
+        let devices = names.iter().enumerate().map(|(i, name)| Device::new(name, 100 + i as u64)).collect();
         Self {
             devices,
             links: BTreeSet::new(),
@@ -209,27 +200,13 @@ impl Sim {
         let mtime_ns = self.tick();
         let d = self.idx(device);
         self.devices[d].disk.make_parents(path);
-        self.devices[d].disk.files.insert(
-            path.into(),
-            File {
-                bytes: bytes.to_vec(),
-                mtime_ns,
-                executable: false,
-            },
-        );
+        self.devices[d].disk.files.insert(path.into(), File { bytes: bytes.to_vec(), mtime_ns, executable: false });
     }
 
     fn write_at(&mut self, device: &str, path: &str, bytes: &[u8], mtime_ns: i128) {
         let d = self.idx(device);
         self.devices[d].disk.make_parents(path);
-        self.devices[d].disk.files.insert(
-            path.into(),
-            File {
-                bytes: bytes.to_vec(),
-                mtime_ns,
-                executable: false,
-            },
-        );
+        self.devices[d].disk.files.insert(path.into(), File { bytes: bytes.to_vec(), mtime_ns, executable: false });
     }
 
     fn remove(&mut self, device: &str, path: &str) {
@@ -248,11 +225,7 @@ impl Sim {
     }
 
     fn read(&self, device: &str, path: &str) -> Option<Vec<u8>> {
-        self.devices[self.idx(device)]
-            .disk
-            .files
-            .get(path)
-            .map(|f| f.bytes.clone())
+        self.devices[self.idx(device)].disk.files.get(path).map(|f| f.bytes.clone())
     }
 
     // ── Lifecycle ──
@@ -293,9 +266,8 @@ impl Sim {
     /// Take a device offline: its links drop, and its engine stops (as if the process exited).
     fn stop(&mut self, name: &str) {
         let d = self.idx(name);
-        let peers: Vec<usize> = (0..self.devices.len())
-            .filter(|&o| self.links.contains(&(d.min(o), d.max(o))))
-            .collect();
+        let peers: Vec<usize> =
+            (0..self.devices.len()).filter(|&o| self.links.contains(&(d.min(o), d.max(o)))).collect();
         for other in peers {
             self.disconnect(d, other);
         }
@@ -359,10 +331,7 @@ impl Sim {
     }
 
     fn fingerprint(&self) -> Vec<(u64, Disk)> {
-        self.devices
-            .iter()
-            .map(|d| (d.engine.index().max_sequence(), d.disk.clone()))
-            .collect()
+        self.devices.iter().map(|d| (d.engine.index().max_sequence(), d.disk.clone())).collect()
     }
 
     fn deliver(&mut self, from: usize, to: usize, frame: Vec<u8>) {
@@ -415,13 +384,7 @@ impl Sim {
                 staged[offset as usize..offset as usize + data.len()].copy_from_slice(&data);
                 vec![]
             }
-            Action::Commit {
-                path,
-                expect,
-                conflict_copy,
-                mtime_ns,
-                executable,
-            } => {
+            Action::Commit { path, expect, conflict_copy, mtime_ns, executable } => {
                 let device = &mut self.devices[d];
                 let outcome = if !device.disk.matches(&path, &expect) {
                     Outcome::Changed
@@ -436,23 +399,12 @@ impl Sim {
                     device.disk.dirs.remove(&path);
                     let bytes = device.staging.remove(&path).expect("staged before commit");
                     device.disk.make_parents(&path);
-                    device.disk.files.insert(
-                        path.clone(),
-                        File {
-                            bytes,
-                            mtime_ns,
-                            executable,
-                        },
-                    );
+                    device.disk.files.insert(path.clone(), File { bytes, mtime_ns, executable });
                     Outcome::Done
                 };
                 self.devices[d].engine.done(&path, outcome, now)
             }
-            Action::MakeDir {
-                path,
-                expect,
-                conflict_copy,
-            } => {
+            Action::MakeDir { path, expect, conflict_copy } => {
                 let device = &mut self.devices[d];
                 let outcome = if device.disk.matches(&path, &expect) {
                     if let Some(file) = device.disk.files.remove(&path)
@@ -542,13 +494,7 @@ fn pseudo_random(size: usize, seed: u32) -> Vec<u8> {
 }
 
 fn files_named(sim: &Sim, device: &str, pred: impl Fn(&str) -> bool) -> Vec<String> {
-    sim.device(device)
-        .disk
-        .files
-        .keys()
-        .filter(|p| pred(p))
-        .cloned()
-        .collect()
+    sim.device(device).disk.files.keys().filter(|p| pred(p)).cloned().collect()
 }
 
 // ── Scenarios ──────────────────────────────────────────────────────────
@@ -594,10 +540,7 @@ fn offline_delete_does_not_come_back() {
         sim.connect_all();
         sim.settle();
 
-        assert!(
-            sim.read("a", "x.md").is_none(),
-            "{deleter} deleted x.md while {offline} was offline"
-        );
+        assert!(sim.read("a", "x.md").is_none(), "{deleter} deleted x.md while {offline} was offline");
         assert!(sim.read("b", "x.md").is_none());
         sim.assert_converged(&["a", "b"]);
     }
@@ -645,11 +588,7 @@ fn equal_mtime_conflict_breaks_the_tie_by_device_id() {
     sim.settle();
 
     sim.assert_converged(&["a", "b"]);
-    assert_eq!(
-        sim.read("a", "x.md").as_deref(),
-        Some(&b"BBBB"[..]),
-        "device b > a wins the tie"
-    );
+    assert_eq!(sim.read("a", "x.md").as_deref(), Some(&b"BBBB"[..]), "device b > a wins the tie");
     assert_eq!(files_named(&sim, "a", conflict::is_copy).len(), 1);
 }
 
@@ -678,11 +617,7 @@ fn an_edit_beats_a_concurrent_delete_both_ways() {
         sim.settle();
 
         sim.assert_converged(&["a", "b"]);
-        assert_eq!(
-            sim.read("a", "x.md").as_deref(),
-            Some(&b"edited"[..]),
-            "a_deletes={a_deletes}"
-        );
+        assert_eq!(sim.read("a", "x.md").as_deref(), Some(&b"edited"[..]), "a_deletes={a_deletes}");
     }
 }
 
@@ -773,8 +708,7 @@ fn a_rename_reuses_every_chunk() {
     assert!(sim.read("b", "a.bin").is_none());
     assert_eq!(sim.device("b").count(|e| matches!(e, Event::ChunkFetched { .. })), 0);
     assert_eq!(
-        sim.device("b")
-            .count(|e| matches!(e, Event::ChunkReused { path, count } if path == "b.bin" && *count == 16)),
+        sim.device("b").count(|e| matches!(e, Event::ChunkReused { path, count } if path == "b.bin" && *count == 16)),
         1
     );
 }
@@ -914,15 +848,7 @@ fn unsafe_and_ignored_paths_from_a_peer_are_refused() {
         forged_root,
     ];
     let now = sim.now_secs;
-    let actions = sim.devices[b_index].engine.message(
-        &a,
-        Message::Index {
-            files,
-            full: false,
-            last: true,
-        },
-        now,
-    );
+    let actions = sim.devices[b_index].engine.message(&a, Message::Index { files, full: false, last: true }, now);
     sim.run(b_index, actions);
     sim.settle();
     assert_eq!(sim.device("b").count(|e| matches!(e, Event::Refused { .. })), 6);
@@ -991,10 +917,7 @@ fn a_hub_between_two_concurrent_editors_converges_everyone() {
 
     sim.assert_converged(&["a", "b", "c"]);
     let all: BTreeSet<Vec<u8>> = sim.device("b").disk.files.values().map(|f| f.bytes.clone()).collect();
-    assert!(
-        all.contains(&b"edit from a"[..]) && all.contains(&b"edit from c"[..]),
-        "{all:?}"
-    );
+    assert!(all.contains(&b"edit from a"[..]) && all.contains(&b"edit from c"[..]), "{all:?}");
 }
 
 #[test]
@@ -1015,10 +938,7 @@ fn an_index_reset_does_not_reuse_version_counters() {
 
     sim.assert_converged(&["a", "b"]);
     let all: BTreeSet<Vec<u8>> = sim.device("b").disk.files.values().map(|f| f.bytes.clone()).collect();
-    assert!(
-        all.contains(&b"edited after the reset"[..]),
-        "a's edit reached b: {all:?}"
-    );
+    assert!(all.contains(&b"edited after the reset"[..]), "a's edit reached b: {all:?}");
 }
 
 #[test]
@@ -1040,18 +960,9 @@ fn a_bad_chunk_source_is_skipped_for_another_holder() {
     sim.connect("c", "d");
     sim.drain_wire();
 
-    assert_eq!(
-        sim.read("d", "data.bin").as_deref(),
-        Some(&bytes[..]),
-        "d got the file from c"
-    );
+    assert_eq!(sim.read("d", "data.bin").as_deref(), Some(&bytes[..]), "d got the file from c");
     let c = sim.device("c").id.clone();
-    assert!(
-        sim.device("d")
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::ChunkFetched { from, .. } if from == &c))
-    );
+    assert!(sim.device("d").events.iter().any(|e| matches!(e, Event::ChunkFetched { from, .. } if from == &c)));
 }
 
 #[test]
@@ -1077,10 +988,7 @@ fn nothing_but_hello_is_answered_before_the_handshake() {
     let mut engine = Engine::new(FOLDER, index, Ignore::default());
     engine.peer_connected(a.clone());
     let actions = engine.message(&a, Message::ChunkRequest { id: 1, hash }, 0);
-    assert!(
-        actions.is_empty(),
-        "a chunk request before Hello is dropped: {actions:?}"
-    );
+    assert!(actions.is_empty(), "a chunk request before Hello is dropped: {actions:?}");
 }
 
 #[test]
@@ -1099,11 +1007,7 @@ fn a_file_too_large_for_one_entry_is_not_indexed() {
     };
     let actions = engine.local_scan(vec![observed], Vec::new(), 0);
     assert!(engine.index().get("huge.bin").is_none());
-    assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::Event(Event::Error { op, .. }) if op == "index"))
-    );
+    assert!(actions.iter().any(|a| matches!(a, Action::Event(Event::Error { op, .. }) if op == "index")));
 }
 
 #[test]
@@ -1137,9 +1041,7 @@ fn a_merge_too_large_to_send_keeps_the_local_entry() {
     let (a, b) = (DeviceId::new("a").unwrap(), DeviceId::new("b").unwrap());
     // Each side's vector alone fits a frame; merged, they do not.
     let vector = |prefix: &str| -> agent_sync::model::VersionVector {
-        (0..95_000)
-            .map(|i| (DeviceId::new(format!("{prefix}{i:0>90}")).unwrap(), 1))
-            .collect()
+        (0..95_000).map(|i| (DeviceId::new(format!("{prefix}{i:0>90}")).unwrap(), 1)).collect()
     };
     let entry = |bytes: &[u8], version, by: &DeviceId| {
         let map = ChunkMap::build(bytes);
@@ -1174,25 +1076,9 @@ fn a_merge_too_large_to_send_keeps_the_local_entry() {
         resume_epoch: 0,
     };
     engine.message(&a, hello, 0);
-    let actions = engine.message(
-        &a,
-        Message::Index {
-            files: vec![theirs],
-            full: true,
-            last: true,
-        },
-        0,
-    );
-    assert!(
-        actions
-            .iter()
-            .any(|action| matches!(action, Action::Event(Event::Error { op, .. }) if op == "merge"))
-    );
-    assert_eq!(
-        engine.index().get("x.md").unwrap().root,
-        ours.root,
-        "the local entry is kept"
-    );
+    let actions = engine.message(&a, Message::Index { files: vec![theirs], full: true, last: true }, 0);
+    assert!(actions.iter().any(|action| matches!(action, Action::Event(Event::Error { op, .. }) if op == "merge")));
+    assert_eq!(engine.index().get("x.md").unwrap().root, ours.root, "the local entry is kept");
 }
 
 #[test]
@@ -1226,31 +1112,14 @@ fn an_entry_ignored_then_allowed_is_pulled_without_a_resync() {
     };
     engine.message(&a, hello, 0);
     let files = vec![entry("x.md", 1), entry("y.md", 2)];
-    let actions = engine.message(
-        &a,
-        Message::Index {
-            files,
-            full: true,
-            last: true,
-        },
-        0,
-    );
+    let actions = engine.message(&a, Message::Index { files, full: true, last: true }, 0);
     let staged = |actions: &[Action], name: &str| {
-        actions
-            .iter()
-            .any(|action| matches!(action, Action::Stage { path, .. } if path == name))
+        actions.iter().any(|action| matches!(action, Action::Stage { path, .. } if path == name))
     };
     assert!(staged(&actions, "y.md") && !staged(&actions, "x.md"));
-    assert_eq!(
-        engine.index().peer(&a).unwrap().max_sequence,
-        2,
-        "the cursor moved past x.md"
-    );
+    assert_eq!(engine.index().peer(&a).unwrap().max_sequence, 2, "the cursor moved past x.md");
 
     // The rule goes away: x.md is pulled from what was recorded, with no new index from a.
     let actions = engine.set_ignore(Ignore::default());
-    assert!(
-        staged(&actions, "x.md"),
-        "x.md is pulled once no longer ignored: {actions:?}"
-    );
+    assert!(staged(&actions, "x.md"), "x.md is pulled once no longer ignored: {actions:?}");
 }

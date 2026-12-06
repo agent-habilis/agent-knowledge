@@ -61,9 +61,7 @@ impl Ignore {
         (1..=components.len()).any(|len| {
             let prefix = &components[..len];
             let prefix_is_dir = len < components.len() || is_dir;
-            self.patterns
-                .iter()
-                .any(|pattern| pattern.matches(prefix, prefix_is_dir))
+            self.patterns.iter().any(|pattern| pattern.matches(prefix, prefix_is_dir))
         })
     }
 }
@@ -88,9 +86,9 @@ fn match_parts(parts: &[&str], path: &[&str]) -> bool {
     match parts.split_first() {
         None => path.is_empty(),
         Some((&"**", rest)) => (0..=path.len()).any(|skip| match_parts(rest, &path[skip..])),
-        Some((part, rest)) => path
-            .split_first()
-            .is_some_and(|(name, path_rest)| glob(part, name) && match_parts(rest, path_rest)),
+        Some((part, rest)) => {
+            path.split_first().is_some_and(|(name, path_rest)| glob(part, name) && match_parts(rest, path_rest))
+        }
     }
 }
 
@@ -126,13 +124,7 @@ mod tests {
     #[test]
     fn hidden_components_are_always_ignored() {
         let none = Ignore::default();
-        for path in [
-            ".git/config",
-            "notes/.x.swp",
-            ".agent-knowledge/index",
-            ".agentignore",
-            "a/.b/c.md",
-        ] {
+        for path in [".git/config", "notes/.x.swp", ".agent-knowledge/index", ".agentignore", "a/.b/c.md"] {
             assert!(none.is_ignored(path, false), "{path}");
         }
         assert!(!none.is_ignored("notes/keep.md", false));
@@ -144,10 +136,7 @@ mod tests {
         let ignore = Ignore::parse("*.log\n# comment\n\ntmp?\n");
         assert!(ignore.is_ignored("debug.log", false));
         assert!(ignore.is_ignored("a/b/trace.log", false));
-        assert!(
-            ignore.is_ignored("a/tmp1/x.md", false),
-            "a matching dir hides its contents"
-        );
+        assert!(ignore.is_ignored("a/tmp1/x.md", false), "a matching dir hides its contents");
         assert!(!ignore.is_ignored("log.md", false));
         assert!(!ignore.is_ignored("tmp12", false));
     }

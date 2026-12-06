@@ -8,11 +8,7 @@ fn env_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
 }
 
 fn live(kind: Kind, folder: &str) -> Memory {
-    Memory {
-        pid: std::process::id(),
-        kind,
-        folder: PathBuf::from(folder),
-    }
+    Memory { pid: std::process::id(), kind, folder: PathBuf::from(folder) }
 }
 
 /// A pid that just exited, so no process holds it.
@@ -25,11 +21,8 @@ fn dead_pid() -> u32 {
 
 #[test]
 fn session_id_comes_from_the_agent_env() {
-    let all = [
-        ("CLAUDE_CODE_SESSION_ID", "claude-1"),
-        ("CODEX_THREAD_ID", "codex-1"),
-        ("AGENT_KNOWLEDGE_SESSION", "own-1"),
-    ];
+    let all =
+        [("CLAUDE_CODE_SESSION_ID", "claude-1"), ("CODEX_THREAD_ID", "codex-1"), ("AGENT_KNOWLEDGE_SESSION", "own-1")];
 
     assert_eq!(memory::session_id(env_from(&all)).unwrap(), "claude-1");
     assert_eq!(memory::session_id(env_from(&all[1..])).unwrap(), "codex-1");
@@ -69,6 +62,33 @@ fn claim_makes_the_memory_current_and_drop_releases_it() {
 }
 
 #[test]
+fn the_status_file_sits_beside_the_entry_and_goes_with_the_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let claim = Claim::acquire(dir.path(), "s1", live(Kind::Share, "/bank")).unwrap();
+    assert_eq!(claim.status_path(), dir.path().join("s1.status.json"));
+    assert_eq!(memory::status_path(dir.path(), "s1"), claim.status_path());
+    std::fs::write(claim.status_path(), "{}").unwrap();
+
+    drop(claim);
+
+    assert!(!memory::status_path(dir.path(), "s1").exists());
+}
+
+#[test]
+fn a_dead_process_claim_leaves_the_newer_status_file_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let stale = Memory { pid: dead_pid(), kind: Kind::Share, folder: PathBuf::from("/old") };
+    let stale = Claim::acquire(dir.path(), "s1", stale).unwrap();
+    let fresh = Claim::acquire(dir.path(), "s1", live(Kind::Mount, "/new")).unwrap();
+    std::fs::write(fresh.status_path(), "{}").unwrap();
+
+    // The stale claim no longer owns the entry, so it must not delete the new status file.
+    drop(stale);
+
+    assert!(fresh.status_path().exists());
+}
+
+#[test]
 fn second_live_memory_in_one_session_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let _first = Claim::acquire(dir.path(), "s1", live(Kind::Share, "/first")).unwrap();
@@ -77,10 +97,7 @@ fn second_live_memory_in_one_session_is_refused() {
 
     let msg = err.to_string();
     assert!(msg.contains("already") && msg.contains("/first"), "{msg}");
-    assert_eq!(
-        memory::current(dir.path(), "s1").unwrap().unwrap().folder,
-        PathBuf::from("/first")
-    );
+    assert_eq!(memory::current(dir.path(), "s1").unwrap().unwrap().folder, PathBuf::from("/first"));
 }
 
 #[test]
@@ -96,11 +113,7 @@ fn sessions_do_not_block_each_other() {
 #[test]
 fn memory_of_a_dead_process_is_not_current_and_can_be_replaced() {
     let dir = tempfile::tempdir().unwrap();
-    let stale = Memory {
-        pid: dead_pid(),
-        kind: Kind::Mount,
-        folder: PathBuf::from("/old"),
-    };
+    let stale = Memory { pid: dead_pid(), kind: Kind::Mount, folder: PathBuf::from("/old") };
     let old = Claim::acquire(dir.path(), "s1", stale).unwrap();
     assert_eq!(memory::current(dir.path(), "s1").unwrap(), None);
 
