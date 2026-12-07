@@ -180,16 +180,18 @@ other peer that joins or leaves:
 
 ## Limits
 
-- Hidden files and folders (`.git`, `.DS_Store`) do not sync.
+- Hidden files and folders (`.git`, `.DS_Store`) do not sync. List more
+  globs to skip in `.agentignore`.
 - Symlinks, unreadable files, and paths that are not valid UTF-8 do not sync.
 - `.gitignore` is not read: every other file in the folder syncs.
-- Empty folders do not sync.
-- A rename syncs as a delete plus a create.
-- If 2 sides edit 1 file, the edit with the larger timestamp wins. Each peer
-  stamps an edit with its own clock, so if the clocks differ, an earlier
-  edit can win.
+- A file larger than about 15 GiB does not sync.
+- If 2 sides edit 1 file at the same time, the newer edit wins, and the other
+  is kept beside it as `name.sync-conflict-YYYYMMDD-HHMMSS-DEVICE.ext` on
+  every side. Nothing is lost. An edit beats a delete.
 - Each side keeps a full copy of the folder. If you stop a share or a mount,
   the copies that peers already have stay.
+- `<folder>/.agent-knowledge/` holds this side's sync state. Do not copy it
+  to another folder: delete `device` and `index` in the copy.
 
 <br>
 

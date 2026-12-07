@@ -57,7 +57,12 @@ bun test scripts/                                                        # scrip
 
 `cargo fmt --all` fixes the format. `rustfmt.toml` sets the style.
 
-- `src/scan.rs` has the unit tests.
+- `crates/agent-sync` has the unit tests of the engine and `tests/sim.rs`, a
+  deterministic simulation of several devices over an in-memory disk and
+  network. `tests/isolation.rs` fails if the engine gains a runtime, watcher,
+  or network dependency. CI also builds it for `wasm32-unknown-unknown`.
+- `src/host/` has the unit tests of the disk, index store, transport, and
+  link-cap adapters.
 - `tests/memory.rs` checks the session id, the registry, and the one-memory
   rule.
 - `tests/plug.rs` checks the embedded skills, the skills folder, the
@@ -70,7 +75,13 @@ bun test scripts/                                                        # scrip
   nickname, and the 📚 line format.
 - `tests/relay_only.rs` blocks every direct path, so 2 peers sync only
   through the public relay. It needs internet access.
+- `tests/restart.rs` and `tests/restart_probes*.rs` stop and restart peers
+  around deletes and edits. `tests/author_offline.rs` gets a file after its
+  author left. `tests/many_files.rs` syncs 100 files. `tests/status.rs`
+  checks the status file.
 - `scripts/update-license.test.ts` checks the `LICENSE` header rewrite.
+- `e2e/` runs the release binary as real processes on this machine, driven
+  by Bun: `cd e2e && bun install && bun run.ts all`. See `e2e/README.md`.
 
 ### Releasing
 
@@ -109,9 +120,13 @@ To recover a failed release, first check if the tag `v<version>` exists:
   to an agent's skills folder.
 - `src/skills/`: the skills that `plug` installs. Edit them here, then
   rebuild.
-- `src/sync.rs`: the sync loop. Both commands run it.
-- `src/scan.rs`: walks a folder and hashes each file. It also rejects unsafe
-  paths from a peer.
+- `src/sync.rs`: joins the mesh, finds peers, and runs the engine. Both
+  commands run it.
+- `src/host/`: what the engine needs from this machine: `disk.rs` (scan,
+  stage, commit, unsafe-path checks), `store.rs` (device id and index),
+  `net.rs` (the iroh transport), `topology.rs` (the link cap).
+- `crates/agent-sync`: the sync engine. It does no I/O, so other hosts
+  (agent-share, a browser) can reuse it.
 - `src/status.rs`: the status file that a running memory writes, and the 📚
   block that `status` prints from it.
 - `src/watch.rs`: the file watcher. It sends 1 tick after 300ms with no
@@ -120,20 +135,26 @@ To recover a failed release, first check if the tag `v<version>` exists:
 
 ### How it works
 
-- **The hash** is a habilis-network mesh id. The mesh uses all lookups: mDNS,
-  DHT, and relay.
-- **The file list** is an index blob per author. An index maps each path to
-  the sha256, a blob ticket, and a timestamp of the file, or to a delete.
-- **The mesh `state` document** is an automerge CRDT (a data type that merges
-  edits from many writers). It holds one slice per author, and each slice
-  points to that author's index blob.
-- **The file bytes** go through the blob ticket of each entry, because a
-  gossip frame holds at most 3840 bytes.
-- **Echo stop:** each side keeps the last synced sha256 of each path. A
-  change that matches it is the side's own echo, so the side skips it.
-- **Conflicts:** for each path, the entry with the larger timestamp wins. A
-  winning delete removes the local copy. The timestamp comes from the wall
-  clock of each peer.
+The full spec is in [`docs/sync-protocol.md`](docs/sync-protocol.md).
+
+- **The hash** is a habilis-network mesh id. The mesh finds peers (mDNS,
+  DHT, relay) and is the trust boundary: each member publishes its sync
+  device id and address in its own slice of the mesh `state` document.
+- **The files** move over their own protocol on a separate iroh endpoint,
+  like Syncthing's: each side keeps an index with a version vector per path,
+  sends only what changed since the peer last saw it, and fetches 64 KiB
+  chunks by their blake3 address from any peer that has them. A rename or an
+  append moves no bytes the side already has.
+- **Deletes** are tombstones, kept in the index, so a file deleted while a
+  peer was offline does not come back.
+- **Conflicts:** version vectors tell a newer edit from a concurrent one. Of
+  2 concurrent edits, the newer mtime wins and the other is kept as a
+  `.sync-conflict-` copy on every side. An edit beats a delete.
+- **Links:** up to 16 per device (`AGENT_KNOWLEDGE_MAX_PEERS`). Past that,
+  each device links to its neighbors on a ring of device ids, and a change
+  crosses the ring hop by hop.
+- **State on disk:** `<folder>/.agent-knowledge/` holds the device id, the
+  index, and the staging files. It never syncs.
 - **The status file:** the running process keeps its state in
   `<registry>/<session>.status.json`, beside its registry entry, and removes
   it when it stops.

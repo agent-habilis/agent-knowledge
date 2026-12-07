@@ -9,17 +9,23 @@ homepage = "https://github.com/agent-habilis/agent-knowledge"
 rust-version = "1.95"
 publish = false
 
+[workspace]
+members = ["crates/agent-sync"]
+
 [dependencies]
 tracing = "0.1"
-# Same rev as agent-share's `chore-migrate-habilis-network`. Do not declare `iroh`:
+# Pinned to a release tag. Do not declare `iroh`:
 # habilis-network owns which iroh fork is in the graph.
-habilis-network = { git = "https://github.com/agent-habilis/habilis-network", rev = "311557e7f9eb3ee273afee2e1bc4c49dc8d2f453", features = ["blob"] }
+habilis-network = { git = "https://github.com/agent-habilis/habilis-network", tag = "v0.6.1" }
+agent-sync = { path = "crates/agent-sync" }
+habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", tag = "v0.6.1" }
 anyhow = "1"
+getrandom = "0.3"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 notify = "8"
 serde_json = "1"
-sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -28,7 +34,7 @@ tempfile = "3"
 # Pauses the test clock, so a test can wait out the fetch deadline and the retry backoff in no real time.
 tokio = { version = "1", features = ["test-util"] }
 # Test hooks only: `block_ip_paths` takes every direct path away, so a test can force the relay.
-habilis-network = { git = "https://github.com/agent-habilis/habilis-network", rev = "311557e7f9eb3ee273afee2e1bc4c49dc8d2f453", features = ["blob", "iroh-test-utils"] }
+habilis-network = { git = "https://github.com/agent-habilis/habilis-network", tag = "v0.6.1", features = ["iroh-test-utils"] }
 
 [profile.release]
 opt-level = 3

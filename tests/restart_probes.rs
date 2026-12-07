@@ -3,7 +3,8 @@ mod common;
 use common::{Peer, wait_for};
 use std::time::{Duration, SystemTime};
 
-const INDEX_FILE: &str = ".agent-knowledge-index.json";
+/// The index the engine persists inside the synced folder.
+const INDEX_FILE: &str = ".agent-knowledge/index";
 
 /// P1. A peer that took a remote delete keeps a live entry in its own index. When it restarts, that entry
 /// becomes a tombstone with a new ts, and it deletes a newer copy that another peer made in the meantime.
@@ -21,8 +22,6 @@ async fn a_restart_does_not_delete_a_file_recreated_while_stopped() {
     wait_for(&mount_dir.path().join("a.md"), None).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     mount.stop().await;
-    let saved = std::fs::read_to_string(mount_dir.path().join(INDEX_FILE)).unwrap_or_default();
-    eprintln!("mount own index after the remote delete: {saved}");
 
     std::fs::write(share_dir.path().join("a.md"), "v2").unwrap();
     tokio::time::sleep(Duration::from_secs(5)).await;
