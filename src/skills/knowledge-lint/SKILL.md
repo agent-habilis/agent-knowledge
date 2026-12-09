@@ -63,8 +63,9 @@ Claude Code, `$knowledge-mount` in Codex, `/skill:knowledge-mount` in Pi.
 5. **Tell what each severity means, in one line each, only for the
    severities in the report:**
    - `error`: the file breaks the OKF v0.2 spec. A peer can fail to read it.
-   - `warning`: the bank conforms, but the file has a mistake worth a fix,
-     for example a missing recommended field or a bad link anchor.
+   - `warning`: the file has a mistake worth a fix, for example a missing
+     recommended field or a bad link anchor. A warning alone does not break
+     the spec.
    - `info`: a state that the spec permits, for example a link to a concept
      that does not exist.
 

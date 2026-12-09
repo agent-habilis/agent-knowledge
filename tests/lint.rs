@@ -127,6 +127,25 @@ fn files_that_agentignore_excludes_are_not_checked() {
 }
 
 #[test]
+fn a_synced_resource_file_counts_as_present() {
+    let bank = tempfile::tempdir().unwrap();
+    valid_bank(bank.path());
+    let check = "---\ntype: Attested Computation\nattester: { resource: /scripts/check.py }\n---\n\nChecks.\n";
+    write(bank.path(), "notes/check.md", check);
+    write(bank.path(), "notes/gone.md", &check.replace("check.py", "gone.py"));
+    write(bank.path(), "scripts/check.py", "print('ok')\n");
+
+    let report = stdout(&lint(bank.path()));
+
+    assert!(!report.contains("`/scripts/check.py` which does not exist"), "{report}");
+    assert!(
+        report.contains("`/scripts/gone.py` which does not exist"),
+        "a missing resource is still reported:\n{report}"
+    );
+    assert!(report.ends_with(" in 6 files\n"), "only .md files count:\n{report}");
+}
+
+#[test]
 fn lint_does_not_change_the_bank() {
     let bank = tempfile::tempdir().unwrap();
     valid_bank(bank.path());

@@ -58,15 +58,16 @@ impl Report {
 /// Check the `.md` files of the bank at `root` that sync. It reads `root` and never writes to it.
 ///
 /// The `okf` crate reads every folder, hidden ones too, so the synced files are copied to a temporary folder first.
-/// Thus a link to a hidden file is broken, as it is for a peer.
+/// Thus a link to a hidden file is broken, as it is for a peer. Files that are not `.md` are copied too, because a
+/// concept can name one as a resource.
 pub fn lint(root: &Path) -> Result<Report> {
     let copy = tempfile::tempdir().context("cannot make a temporary folder")?;
     let mut files = 0;
     let ignore =
         sync::read_ignore(root).with_context(|| format!("cannot read the ignore file of {}", root.display()))?;
-    let synced = synced_markdown(root, &ignore).with_context(|| format!("cannot read {}", root.display()))?;
+    let synced = synced_files(root, &ignore).with_context(|| format!("cannot read {}", root.display()))?;
     for rel in synced {
-        if copy_file(&root.join(&rel), &copy.path().join(&rel))? {
+        if copy_file(&root.join(&rel), &copy.path().join(&rel))? && rel.ends_with(".md") {
             files += 1;
         }
     }
@@ -99,9 +100,9 @@ fn copy_file(from: &Path, to: &Path) -> Result<bool> {
     }
 }
 
-/// The `.md` files under `root` that the sync sends, relative to `root`. Symlinks do not sync, and neither does a
+/// The files under `root` that the sync sends, relative to `root`. Symlinks do not sync, and neither does a
 /// path that `ignore` excludes.
-fn synced_markdown(root: &Path, ignore: &Ignore) -> io::Result<Vec<String>> {
+fn synced_files(root: &Path, ignore: &Ignore) -> io::Result<Vec<String>> {
     let mut found = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -118,7 +119,7 @@ fn synced_markdown(root: &Path, ignore: &Ignore) -> io::Result<Vec<String>> {
             let kind = entry.file_type()?;
             if kind.is_dir() && !ignore.is_ignored(&rel, true) {
                 stack.push(path);
-            } else if kind.is_file() && rel.ends_with(".md") && !ignore.is_ignored(&rel, false) {
+            } else if kind.is_file() && !ignore.is_ignored(&rel, false) {
                 found.push(rel);
             }
         }
