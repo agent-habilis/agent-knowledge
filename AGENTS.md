@@ -44,8 +44,8 @@ changes `<folder>`.
 
 ### Testing
 
-CI (`.github/workflows/ci.yml`) runs 5 jobs on each push and pull request to
-`main`. To run the same checks locally:
+CI (`.github/workflows/ci.yml`) runs these jobs on each push and pull request
+to `main`. To run the same checks locally:
 
 ```bash
 cargo fmt --all -- --check                                               # fmt
@@ -53,6 +53,7 @@ cargo clippy --workspace --all-targets -- -D warnings                    # clipp
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items  # doc
 cargo test --workspace --no-fail-fast                                    # test
 bun test scripts/                                                        # scripts
+bun run test:e2e                                                         # e2e
 ```
 
 `cargo fmt --all` fixes the format. `rustfmt.toml` sets the style.
@@ -71,6 +72,10 @@ bun test scripts/                                                        # scrip
 - `tests/relay_only.rs` blocks every direct path, so 2 peers sync only
   through the public relay. It needs internet access.
 - `scripts/update-license.test.ts` checks the `LICENSE` header rewrite.
+- `e2e/lint.test.ts` runs the release binary `lint <folder>` on each bank in
+  `e2e/fixtures/lint/`. It compares stdout and the exit code to the
+  `stdout.txt` and `exit-code.txt` of the case. To test another binary, set
+  `AGENT_KNOWLEDGE_BIN`.
 
 ### Releasing
 

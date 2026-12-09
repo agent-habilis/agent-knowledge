@@ -1,0 +1,2 @@
+warning notes/b.md link anchor `#nowhere` does not match any heading in target concept `notes/a`
+0 errors, 1 warnings, 0 info in 4 files

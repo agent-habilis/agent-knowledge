@@ -66,6 +66,18 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --no-fail-fast
 
+  # Runs the release binary on the fixture banks in e2e/fixtures/, as a user runs it.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: oven-sh/setup-bun@v2
+      - run: bun run test:e2e
+
   # The release workflow runs these scripts to rewrite the LICENSE header.
   scripts:
     runs-on: ubuntu-latest

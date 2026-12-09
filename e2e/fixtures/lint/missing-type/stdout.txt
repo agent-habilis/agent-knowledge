@@ -1,0 +1,4 @@
+error notes/untyped.md missing required frontmatter field `type`
+warning notes/untyped.md missing recommended frontmatter field `description`
+warning notes/untyped.md missing recommended frontmatter field `generated`
+1 errors, 2 warnings, 0 info in 5 files

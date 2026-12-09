@@ -1,0 +1,5 @@
+---
+title: Untyped
+---
+
+No type.
