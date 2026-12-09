@@ -60,7 +60,8 @@ impl Report {
 pub fn lint(root: &Path) -> Result<Report> {
     let copy = tempfile::tempdir().context("cannot make a temporary folder")?;
     let mut files = 0;
-    for rel in scan::scan(root)?.into_keys().filter(|rel| rel.ends_with(".md")) {
+    let synced = scan::scan(root).with_context(|| format!("cannot read {}", root.display()))?;
+    for rel in synced.into_keys().filter(|rel| rel.ends_with(".md")) {
         if copy_file(&root.join(&rel), &copy.path().join(&rel))? {
             files += 1;
         }

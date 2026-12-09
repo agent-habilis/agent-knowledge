@@ -41,9 +41,9 @@ enum Command {
     },
     /// Print the folder of this agent session's memory, or fail if it runs none.
     Status,
-    /// Check this session's memory against OKF v0.2 and print 1 line per problem. Never changes a file. Fails if
-    /// the memory has an error.
-    Lint,
+    /// Check a folder against OKF v0.2 and print 1 line per problem. Never changes a file. Fails if the folder
+    /// has an error.
+    Lint { folder: PathBuf },
 }
 
 /// The project emoji. Every line printed for the chat starts with it.
@@ -83,7 +83,9 @@ fn claim(kind: Kind, folder: &Path) -> anyhow::Result<Claim> {
 fn status() -> anyhow::Result<()> {
     let session = memory::session_id(env)?;
     let registry = memory::registry_dir(env)?;
-    let running = running_memory(&registry, &session)?;
+    let Some(running) = memory::current(&registry, &session)? else {
+        bail!("no memory bank in this session ({session}); start one with knowledge-share or knowledge-mount");
+    };
     println!("{}", running.folder.display());
     if let Some(state) = Status::read(&memory::status_path(&registry, &session))? {
         println!("\n{}", status::render(&state, running.kind.as_str(), status::now()));
@@ -91,18 +93,9 @@ fn status() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The memory that `session` runs, or an error that says how to start one.
-fn running_memory(registry: &Path, session: &str) -> anyhow::Result<Memory> {
-    let Some(running) = memory::current(registry, session)? else {
-        bail!("no memory bank in this session ({session}); start one with knowledge-share or knowledge-mount");
-    };
-    Ok(running)
-}
-
-/// Print 1 line per problem of this session's memory, then a summary. Fails if the memory has an error.
-fn run_lint() -> anyhow::Result<()> {
-    let running = running_memory(&memory::registry_dir(env)?, &memory::session_id(env)?)?;
-    let report = lint::lint(&running.folder)?;
+/// Print 1 line per problem of `folder`, then a summary. Fails if the folder has an error.
+fn run_lint(folder: &Path) -> anyhow::Result<()> {
+    let report = lint::lint(folder)?;
     for finding in &report.findings {
         println!("{finding}");
     }
@@ -165,7 +158,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Plug { agents } => run_plug(agents),
         Command::Status => status(),
-        Command::Lint => run_lint(),
+        Command::Lint { folder } => run_lint(&folder),
     }
 }
 

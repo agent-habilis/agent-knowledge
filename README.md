@@ -188,8 +188,9 @@ other peer that joins or leaves:
 
 ## Lint
 
-`agent-knowledge lint` checks the memory bank of this session against OKF
-v0.2. It uses the [`okf-validator`](https://crates.io/crates/okf-validator)
+`agent-knowledge lint <folder>` checks a folder against OKF v0.2. It uses
+no session state, so it can check any folder, for example a bank before you
+share it. It uses the [`okf-validator`](https://crates.io/crates/okf-validator)
 crate. It reads the files and never changes them.
 
 ```text
@@ -208,7 +209,6 @@ info notes/a.md link target does not resolve to a concept in the bundle: gone.md
   the exit code.
 - Only the files that sync are checked. Hidden files and folders are not.
   Thus a link to a hidden file is broken, as it is for a peer.
-- If the session runs no memory bank, `lint` fails.
 
 <br>
 

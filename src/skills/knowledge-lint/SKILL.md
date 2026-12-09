@@ -34,10 +34,17 @@ Claude Code, `$knowledge-mount` in Codex, `/skill:knowledge-mount` in Pi.
    `PATH`, stop and tell the user to install it:
    `cargo install --git https://github.com/caiogondim/agent-knowledge`.
 
-2. **Run it.**
+2. **Find the bank.** Run `agent-knowledge status`. Line 1 of stdout is the
+   folder of this session's memory bank.
+   - If it fails with `no memory bank in this session`, stop. Tell the user to
+     run /knowledge-mount <hash> <target> or /knowledge-share <folder> first.
+     Use the agent form of the commands (see Agent differences).
+   - If it fails with another error, stop and show the error.
+
+3. **Run the check** on the folder from step 2.
 
    ```bash
-   agent-knowledge lint
+   agent-knowledge lint <folder>
    ```
 
    Each problem is 1 line on stdout: `<severity> <path> <message>`. The path
@@ -47,16 +54,13 @@ Claude Code, `$knowledge-mount` in Codex, `/skill:knowledge-mount` in Pi.
    - **Exit 0:** the bank conforms to OKF v0.2. Warnings and info can still
      be there.
    - **Non-zero exit with a summary line:** the bank has 1 or more errors.
-   - **Non-zero exit with no summary line:** stop and show the error. If it
-     says `no memory bank in this session`, tell the user to run
-     /knowledge-mount <hash> <target> or /knowledge-share <folder> first. Use
-     the agent form of the commands (see Agent differences).
+   - **Non-zero exit with no summary line:** stop and show the error.
 
-3. **Show the report.** Show the summary line first. Then show the problem
+4. **Show the report.** Show the summary line first. Then show the problem
    lines exactly as they are, in a code block, grouped by severity: `error`,
    then `warning`, then `info`.
 
-4. **Tell what each severity means, in one line each, only for the
+5. **Tell what each severity means, in one line each, only for the
    severities in the report:**
    - `error`: the file breaks the OKF v0.2 spec. A peer can fail to read it.
    - `warning`: the bank conforms, but the file has a mistake worth a fix,
@@ -64,7 +68,7 @@ Claude Code, `$knowledge-mount` in Codex, `/skill:knowledge-mount` in Pi.
    - `info`: a state that the spec permits, for example a link to a concept
      that does not exist.
 
-5. **Point to the fix.** For each file with an error or a warning, suggest
+6. **Point to the fix.** For each file with an error or a warning, suggest
    1 /knowledge-write call that fixes it, for example
    `/knowledge-write add a type to notes/retry-policy.md`. Do not fix the
    files in this skill. A write goes to every peer, so the user decides.
