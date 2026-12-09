@@ -25,12 +25,16 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 notify = "8"
+# The bank is OKF v0.2, and okf 0.3 implements OKF v0.3. The default features only check the code of an
+# Attested Computation in 4 languages, which a bank of notes does not need.
+okf-core = "=0.2.7"
+okf-validator = { version = "=0.2.7", default-features = false }
 serde_json = "1"
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-tempfile = "3"
 # Pauses the test clock, so a test can wait out the fetch deadline and the retry backoff in no real time.
 tokio = { version = "1", features = ["test-util"] }
 # Test hooks only: `block_ip_paths` takes every direct path away, so a test can force the relay.

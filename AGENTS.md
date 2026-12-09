@@ -44,8 +44,8 @@ changes `<folder>`.
 
 ### Testing
 
-CI (`.github/workflows/ci.yml`) runs 5 jobs on each push and pull request to
-`main`. To run the same checks locally:
+CI (`.github/workflows/ci.yml`) runs these jobs on each push and pull request
+to `main`. To run the same checks locally:
 
 ```bash
 cargo fmt --all -- --check                                               # fmt
@@ -53,6 +53,7 @@ cargo clippy --workspace --all-targets -- -D warnings                    # clipp
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items  # doc
 cargo test --workspace --no-fail-fast                                    # test
 bun test scripts/                                                        # scripts
+(cd e2e && bun install && bun run.ts all)                                # e2e
 ```
 
 `cargo fmt --all` fixes the format. `rustfmt.toml` sets the style.

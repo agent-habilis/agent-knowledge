@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -673,12 +673,20 @@ fn spawn_accept_loop(endpoint: Endpoint, device: DeviceId, directory: Directory,
     });
 }
 
-/// The ignore rules: none when the file is absent, `None` when it exists but cannot be read (the
-/// caller keeps the rules it has rather than syncing what they exclude).
+/// The ignore rules of the folder at `root`: none when the file is absent.
+pub(crate) fn read_ignore(root: &Path) -> std::io::Result<Ignore> {
+    match std::fs::read_to_string(root.join(IGNORE_FILE)) {
+        Ok(text) => Ok(Ignore::parse(&text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Ignore::default()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The ignore rules, or `None` when the file exists but cannot be read (the caller keeps the rules
+/// it has rather than syncing what they exclude).
 fn load_ignore(disk: &Disk) -> Option<Ignore> {
-    match std::fs::read_to_string(disk.root().join(IGNORE_FILE)) {
-        Ok(text) => Some(Ignore::parse(&text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Ignore::default()),
+    match read_ignore(disk.root()) {
+        Ok(ignore) => Some(ignore),
         Err(error) => {
             eprintln!("cannot read {IGNORE_FILE}: {error}; keeping the current rules");
             None

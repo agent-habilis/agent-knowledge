@@ -34,6 +34,11 @@ export class Context {
     this.peerOptions = { ...peerOptions, log: (message) => this.record(message) };
   }
 
+  /** The agent-knowledge binary under test. */
+  get binary(): string {
+    return this.peerOptions.binary;
+  }
+
   /** A peer sandbox, not started yet. */
   peer(name: string): Peer {
     const peer = Peer.create(name, this.dir, this.peerOptions);

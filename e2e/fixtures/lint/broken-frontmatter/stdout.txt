@@ -1,0 +1,2 @@
+error notes/broken.md unparseable concept document: Unterminated YAML frontmatter block
+1 errors, 0 warnings, 0 info in 5 files

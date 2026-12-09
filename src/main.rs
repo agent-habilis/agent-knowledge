@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use agent_knowledge::lint;
 use agent_knowledge::memory::{self, Claim, Kind, Memory};
 use agent_knowledge::plug::{self, Agent};
 use agent_knowledge::status::{self, Status};
@@ -40,6 +41,9 @@ enum Command {
     },
     /// Print the folder of this agent session's memory, or fail if it runs none.
     Status,
+    /// Check a folder against OKF v0.2 and print 1 line per problem. Never changes a file. Fails if the folder
+    /// has an error.
+    Lint { folder: PathBuf },
 }
 
 /// The project emoji. Every line printed for the chat starts with it.
@@ -85,6 +89,19 @@ fn status() -> anyhow::Result<()> {
     println!("{}", running.folder.display());
     if let Some(state) = Status::read(&memory::status_path(&registry, &session))? {
         println!("\n{}", status::render(&state, running.kind.as_str(), status::now()));
+    }
+    Ok(())
+}
+
+/// Print 1 line per problem of `folder`, then a summary. Fails if the folder has an error.
+fn run_lint(folder: &Path) -> anyhow::Result<()> {
+    let report = lint::lint(folder)?;
+    for finding in &report.findings {
+        println!("{finding}");
+    }
+    println!("{}", report.summary());
+    if report.errors() > 0 {
+        bail!("the bank is not OKF v0.2 conformant: fix each error with knowledge-write");
     }
     Ok(())
 }
@@ -141,6 +158,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Plug { agents } => run_plug(agents),
         Command::Status => status(),
+        Command::Lint { folder } => run_lint(&folder),
     }
 }
 

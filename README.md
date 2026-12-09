@@ -135,6 +135,14 @@ holds. It never changes the memory bank.
 - The file count, the size, the last sync, the failed transfers, and the
   last 5 changes.
 
+<br>
+
+### `/knowledge-lint`
+
+`/knowledge-lint` checks the memory bank against OKF v0.2 and shows 1 line
+per problem. It never changes the bank. It suggests a `/knowledge-write`
+call for each fix.
+
 The skills that use the memory bank stop with an error if the session has no
 memory bank.
 
