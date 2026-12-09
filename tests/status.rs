@@ -41,11 +41,18 @@ async fn each_side_sees_the_other_peer_and_the_synced_file() {
     let mount = Peer::start_with(mount_options, |_| {}).await;
     wait_for(&mount_dir.path().join("note.md"), Some("hello")).await;
 
-    let seen = wait_status(&share_status, "bob", |status| status.peers.iter().any(|peer| peer.nick == "bob")).await;
+    let seen = wait_status(&share_status, "bob and the file", |status| {
+        status.files == 1 && status.peers.iter().any(|peer| peer.nick == "bob")
+    })
+    .await;
     assert_eq!((seen.nick.as_str(), seen.files), ("alice", 1));
     assert!(seen.changes.iter().any(|change| change.arrow == "↑" && change.path == "note.md"));
 
-    let got = wait_status(&mount_status, "alice", |status| status.peers.iter().any(|peer| peer.nick == "alice")).await;
+    // The file may land on disk a moment before the status file is rewritten.
+    let got = wait_status(&mount_status, "alice and the file", |status| {
+        status.files == 1 && status.peers.iter().any(|peer| peer.nick == "alice")
+    })
+    .await;
     assert_eq!((got.nick.as_str(), got.mesh.as_str(), got.files, got.bytes), ("bob", share.ready.mesh.as_str(), 1, 5));
     assert!(got.changes.iter().any(|change| change.arrow == "↓" && change.path == "note.md"));
     assert!(got.synced_at.is_some());

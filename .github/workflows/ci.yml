@@ -47,7 +47,7 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-  # One crate with a few test binaries, so one job, no shards. `two_way`,
+  # A workspace (the CLI and agent-sync) with a few test binaries, so one job, no shards. `two_way`,
   # `relay_only` and `presence` start real meshes over mDNS, DHT and the public
   # relay, so they need outbound network. The cap kills a wedged mesh test
   # while the run still means something.
@@ -66,18 +66,6 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --no-fail-fast
 
-  # Runs the release binary on the fixture banks in e2e/fixtures/, as a user runs it.
-  e2e:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-      - uses: oven-sh/setup-bun@v2
-      - run: bun run test:e2e
-
   # The release workflow runs these scripts to rewrite the LICENSE header.
   scripts:
     runs-on: ubuntu-latest
@@ -87,3 +75,45 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
       - run: bun test scripts/
+
+  # agent-sync must stay hostable in a browser (agent-share's wasm client).
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: wasm32-unknown-unknown
+      - run: cargo build -p agent-sync --target wasm32-unknown-unknown
+
+  # Real processes on one machine, driven by Bun (see e2e/README.md). Builds the
+  # release binary from this checkout first.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Install
+        working-directory: e2e
+        run: bun install --frozen-lockfile
+      - name: Typecheck
+        working-directory: e2e
+        run: bun run check
+      - name: Run
+        working-directory: e2e
+        run: bun run.ts all
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: e2e/logs/
+          if-no-files-found: ignore

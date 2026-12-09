@@ -1,14 +1,16 @@
 //! Check a memory bank against OKF v0.2, as its peers get it: hidden files do not sync, so they are not checked.
 
 use std::fmt;
+use std::fs;
 use std::io;
 use std::path::Path;
 
+use agent_sync::ignore::Ignore;
 use anyhow::{Context, Result};
 use okf_core::Bundle;
 use okf_validator::Severity;
 
-use crate::scan;
+use crate::sync;
 
 /// One problem in the bank.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,8 +62,10 @@ impl Report {
 pub fn lint(root: &Path) -> Result<Report> {
     let copy = tempfile::tempdir().context("cannot make a temporary folder")?;
     let mut files = 0;
-    let synced = scan::scan(root).with_context(|| format!("cannot read {}", root.display()))?;
-    for rel in synced.into_keys().filter(|rel| rel.ends_with(".md")) {
+    let ignore =
+        sync::read_ignore(root).with_context(|| format!("cannot read the ignore file of {}", root.display()))?;
+    let synced = synced_markdown(root, &ignore).with_context(|| format!("cannot read {}", root.display()))?;
+    for rel in synced {
         if copy_file(&root.join(&rel), &copy.path().join(&rel))? {
             files += 1;
         }
@@ -76,7 +80,7 @@ pub fn lint(root: &Path) -> Result<Report> {
                 let concept = diagnostic.concept.as_ref().and_then(|id| bundle.get(id))?;
                 Some(concept.path.clone())
             });
-            let path = file.and_then(|file| scan::relative(copy.path(), &file));
+            let path = file.and_then(|file| relative(copy.path(), &file));
             Finding { severity: diagnostic.severity, path, message: diagnostic.message }
         })
         .collect();
@@ -93,4 +97,38 @@ fn copy_file(from: &Path, to: &Path) -> Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("cannot read {}", from.display())),
     }
+}
+
+/// The `.md` files under `root` that the sync sends, relative to `root`. Symlinks do not sync, and neither does a
+/// path that `ignore` excludes.
+fn synced_markdown(root: &Path, ignore: &Ignore) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // A peer can delete a dir between the listing and the read.
+            Err(error) if error.kind() == io::ErrorKind::NotFound && dir != root => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(rel) = relative(root, &path) else { continue };
+            let kind = entry.file_type()?;
+            if kind.is_dir() && !ignore.is_ignored(&rel, true) {
+                stack.push(path);
+            } else if kind.is_file() && rel.ends_with(".md") && !ignore.is_ignored(&rel, false) {
+                found.push(rel);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// `path` relative to `root`, with `/` between its parts, or `None` if it is not under `root` or is not UTF-8.
+fn relative(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let parts: Vec<_> = rel.components().map(|c| c.as_os_str().to_str()).collect::<Option<_>>()?;
+    Some(parts.join("/"))
 }

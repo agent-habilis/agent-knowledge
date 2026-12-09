@@ -1,7 +1,0 @@
-{
-  "name": "agent-knowledge",
-  "private": true,
-  "scripts": {
-    "test:e2e": "cargo build --release && bun test e2e/"
-  }
-}

@@ -1,7 +1,6 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-
-use agent_knowledge::scan;
 
 /// A concept that the write skill would produce, with every recommended field set.
 fn concept(title: &str, body: &str) -> String {
@@ -9,6 +8,23 @@ fn concept(title: &str, body: &str) -> String {
         "---\ntype: Note\ntitle: {title}\ndescription: \"About {title}.\"\n\
          generated: {{ by: test/agent, at: \"2026-12-05T10:00:00Z\" }}\n---\n\n# Summary\n\n{body}\n"
     )
+}
+
+/// Every file under `root`, hidden ones too, with its bytes.
+fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                found.insert(path.clone(), std::fs::read(path).unwrap());
+            }
+        }
+    }
+    found
 }
 
 fn write(root: &Path, rel: &str, text: &str) {
@@ -97,15 +113,29 @@ fn hidden_files_are_not_checked_because_they_do_not_sync() {
 }
 
 #[test]
+fn files_that_agentignore_excludes_are_not_checked() {
+    let bank = tempfile::tempdir().unwrap();
+    valid_bank(bank.path());
+    write(bank.path(), ".agentignore", "drafts/\n*.tmp.md\n");
+    write(bank.path(), "drafts/x.md", "no frontmatter at all\n");
+    write(bank.path(), "notes/y.tmp.md", "no frontmatter at all\n");
+
+    let output = lint(bank.path());
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout(&output), "0 errors, 0 warnings, 0 info in 4 files\n");
+}
+
+#[test]
 fn lint_does_not_change_the_bank() {
     let bank = tempfile::tempdir().unwrap();
     valid_bank(bank.path());
     write(bank.path(), "notes/untyped.md", "---\ntitle: Untyped\n---\n");
-    let before = scan::scan(bank.path()).unwrap();
+    let before = files(bank.path());
 
     lint(bank.path());
 
-    assert_eq!(scan::scan(bank.path()).unwrap(), before);
+    assert_eq!(files(bank.path()), before);
 }
 
 #[test]
