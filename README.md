@@ -141,7 +141,7 @@ holds. It never changes the memory bank.
 
 `/knowledge-lint` checks the memory bank against OKF v0.2 and shows 1 line
 per problem. It never changes the bank. It suggests a `/knowledge-write`
-call for each fix. See [Lint](#lint).
+call for each fix.
 
 The skills that use the memory bank stop with an error if the session has no
 memory bank.
@@ -183,32 +183,6 @@ other peer that joins or leaves:
 ```
 
 `share` prints the hash first, on its own line, before these lines.
-
-<br>
-
-## Lint
-
-`agent-knowledge lint <folder>` checks a folder against OKF v0.2. It uses
-no session state, so it can check any folder, for example a bank before you
-share it. It uses the [`okf-validator`](https://crates.io/crates/okf-validator)
-crate. It reads the files and never changes them.
-
-```text
-warning notes/b.md link anchor `#nowhere` does not match any heading in target concept `notes/a`
-error notes/untyped.md missing required frontmatter field `type`
-warning notes/index.md index.md is out of sync with its directory (missing from index: notes/untyped)
-info notes/a.md link target does not resolve to a concept in the bundle: gone.md
-1 errors, 2 warnings, 1 info in 5 files
-```
-
-- Each problem is 1 line: `<severity> <path> <message>`. The path is
-  relative to the bank. The last line is the summary.
-- An `error` breaks the spec. A `warning` is a mistake worth a fix. An
-  `info` is a state that the spec permits, for example a broken link.
-- The exit code is 0 if there is no error. Warnings and info do not change
-  the exit code.
-- Only the files that sync are checked. Hidden files and folders are not.
-  Thus a link to a hidden file is broken, as it is for a peer.
 
 <br>
 
