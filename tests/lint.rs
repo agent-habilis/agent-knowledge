@@ -139,7 +139,9 @@ fn a_synced_resource_file_counts_as_present() {
 
     assert!(!report.contains("`/scripts/check.py` which does not exist"), "{report}");
     assert!(
-        report.contains("`/scripts/gone.py` which does not exist"),
+        report.contains(
+            "warning notes/gone.md `attester.resource` points to `/scripts/gone.py` which does not exist on disk"
+        ),
         "a missing resource is still reported:\n{report}"
     );
     assert!(report.ends_with(" in 6 files\n"), "only .md files count:\n{report}");
