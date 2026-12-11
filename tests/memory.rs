@@ -20,13 +20,11 @@ fn dead_pid() -> u32 {
 }
 
 #[test]
-fn session_id_comes_from_the_agent_env() {
-    let all =
-        [("CLAUDE_CODE_SESSION_ID", "claude-1"), ("CODEX_THREAD_ID", "codex-1"), ("AGENT_KNOWLEDGE_SESSION", "own-1")];
+fn session_id_comes_from_the_env() {
+    let own = [("CLAUDE_CODE_SESSION_ID", "claude-1"), ("AGENT_KNOWLEDGE_SESSION", "own-1")];
 
-    assert_eq!(memory::session_id(env_from(&all)).unwrap(), "claude-1");
-    assert_eq!(memory::session_id(env_from(&all[1..])).unwrap(), "codex-1");
-    assert_eq!(memory::session_id(env_from(&all[2..])).unwrap(), "own-1");
+    assert_eq!(memory::session_id(env_from(&own)).unwrap(), "own-1");
+    assert_eq!(memory::session_id(env_from(&own[..1])).unwrap(), "default", "a harness variable is not read");
     assert_eq!(memory::session_id(env_from(&[])).unwrap(), "default");
 }
 
@@ -122,4 +120,17 @@ fn memory_of_a_dead_process_is_not_current_and_can_be_replaced() {
     drop(old);
 
     assert_eq!(memory::current(dir.path(), "s1").unwrap(), Some(fresh));
+}
+
+#[test]
+fn running_lists_each_live_memory_by_session() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(memory::running(&dir.path().join("missing")).unwrap().is_empty());
+    let live = Memory { pid: std::process::id(), kind: Kind::Share, folder: "/tmp/a".into() };
+    let _a = Claim::acquire(dir.path(), "b-session", live.clone()).unwrap();
+    let _b = Claim::acquire(dir.path(), "a-session", Memory { kind: Kind::Mount, ..live }).unwrap();
+    std::fs::write(dir.path().join("dead.json"), r#"{"pid": 999999999, "kind": "share", "folder": "/x"}"#).unwrap();
+    std::fs::write(dir.path().join("a-session.status.json"), "{}").unwrap();
+    let sessions: Vec<String> = memory::running(dir.path()).unwrap().into_iter().map(|(session, _)| session).collect();
+    assert_eq!(sessions, ["a-session", "b-session"]);
 }

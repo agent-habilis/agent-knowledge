@@ -1,4 +1,4 @@
-//! One memory per agent session: a registry of the share or mount each session runs.
+//! One memory per session: a registry of the share or mount each terminal session or MCP server runs.
 //!
 //! An entry is `<registry>/<session>.json` holding `{pid, kind, folder}`. The
 //! entry counts only while its process is alive, so a memory killed without a
@@ -11,9 +11,10 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
-/// Env vars that name the agent session, most specific first.
-const SESSION_VARS: [&str; 3] = ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "AGENT_KNOWLEDGE_SESSION"];
-/// The session of an agent that exposes no session id, and of a plain terminal.
+/// The env var that names a terminal session. An agent session runs its bank in its MCP server, which
+/// registers under its own pid, so no harness variable is read.
+const SESSION_VAR: &str = "AGENT_KNOWLEDGE_SESSION";
+/// The session of a terminal that names none.
 const DEFAULT_SESSION: &str = "default";
 const MAX_SESSION_ID_LEN: usize = 128;
 
@@ -50,10 +51,7 @@ pub struct Memory {
 
 /// The current agent session. The id becomes a file name, so it is checked.
 pub fn session_id(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<String> {
-    let id = SESSION_VARS
-        .iter()
-        .find_map(|var| env(var).filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| DEFAULT_SESSION.to_owned());
+    let id = env(SESSION_VAR).filter(|value| !value.is_empty()).unwrap_or_else(|| DEFAULT_SESSION.to_owned());
     let safe = id.len() <= MAX_SESSION_ID_LEN && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !safe {
         bail!("unsafe session id {id:?}: use letters, digits, '-' and '_' only");
@@ -75,6 +73,29 @@ pub fn registry_dir(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Path
 /// The memory that `session` runs, if its process is still alive.
 pub fn current(dir: &Path, session: &str) -> anyhow::Result<Option<Memory>> {
     Ok(read_entry(&entry_path(dir, session))?.filter(|memory| is_alive(memory.pid)))
+}
+
+/// Every live memory in the registry, by session, sorted by session.
+pub fn running(dir: &Path) -> anyhow::Result<Vec<(String, Memory)>> {
+    let listing = match std::fs::read_dir(dir) {
+        Ok(listing) => listing,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("cannot read {}", dir.display())),
+    };
+    let mut found = Vec::new();
+    for item in listing {
+        let name = item?.file_name();
+        let Some(session) = name.to_str().and_then(|name| name.strip_suffix(".json")) else { continue };
+        if session.ends_with(".status") {
+            continue;
+        }
+        // A bad entry of another session is not this listing's to fail on.
+        if let Ok(Some(memory)) = current(dir, session) {
+            found.push((session.to_owned(), memory));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
 }
 
 /// The status file of `session`'s memory, beside its entry: the running process writes it, and

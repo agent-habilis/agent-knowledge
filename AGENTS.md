@@ -64,10 +64,15 @@ bun test scripts/                                                        # scrip
   or network dependency. CI also builds it for `wasm32-unknown-unknown`.
 - `src/host/` has the unit tests of the disk, index store, transport, and
   link-cap adapters.
-- `tests/memory.rs` checks the session id, the registry, and the one-memory
-  rule.
-- `tests/plug.rs` checks the embedded skills, the skills folder, the
-  detection of each agent, and the install.
+- `src/bank.rs` has the unit tests of the OKF tools: path rules, index and
+  log upkeep, rename and delete.
+- `tests/mcp.rs` starts 2 `agent-knowledge mcp` processes and drives them
+  over stdio with an MCP client: share on one, mount on the other, write on
+  one and read on the other. It takes about 5s.
+- `tests/memory.rs` checks the session id, the registry, the one-memory
+  rule, and the listing of running memories.
+- `tests/plug.rs` checks the detection of each agent, and that each config
+  edit keeps the rest of the file and comes out clean.
 - `tests/two_way.rs` runs a `share` loop and a `mount` loop in 1 process. It
   checks a create on each side, an edit on the share side, and a delete on
   the mount side. It takes about 10s.
@@ -113,14 +118,18 @@ To recover a failed release, first check if the tag `v<version>` exists:
 
 ### Code map
 
-- `src/main.rs`: the CLI, with the `share`, `mount`, `plug`, and `status`
-  commands.
-- `src/memory.rs`: the one-memory-per-session registry behind `share`,
-  `mount`, and `status`.
-- `src/plug.rs`: embeds `src/skills/*/SKILL.md` in the binary and writes them
-  to an agent's skills folder.
-- `src/skills/`: the skills that `plug` installs. Edit them here, then
-  rebuild.
+- `src/main.rs`: the CLI, with the `share`, `mount`, `mcp`, `plug`,
+  `unplug`, `status`, and `lint` commands.
+- `src/mcp/`: the MCP server. `mod.rs` has the tools; a bank that `share` or
+  `mount` starts runs in the server's process. `instructions.md` is what the
+  server tells the agent: edit it to change how agents use the bank.
+- `src/bank.rs`: the OKF operations behind `list`, `read`, `write`,
+  `rename`, and `delete`.
+- `src/memory.rs`: the registry of running memories, one per terminal
+  session or MCP server, behind `status`.
+- `src/plug/`: registers the MCP server with each harness. `pi/index.ts` is
+  the pi extension and `agy/` the agy plugin; both are embedded, with the
+  binary path written over `{{AGENT_KNOWLEDGE_BIN}}`.
 - `src/sync.rs`: joins the mesh, finds peers, and runs the engine. Both
   commands run it.
 - `src/host/`: what the engine needs from this machine: `disk.rs` (scan,
@@ -158,4 +167,8 @@ The full spec is in [`docs/sync-protocol.md`](docs/sync-protocol.md).
   index, and the staging files. It never syncs.
 - **The status file:** the running process keeps its state in
   `<registry>/<session>.status.json`, beside its registry entry, and removes
-  it when it stops.
+  it when it stops. An MCP server registers as the session `mcp-<pid>`.
+- **MCP:** the harness starts one server per session, so one bank per
+  session follows from the process. Join and leave notices wait in a
+  bounded queue and go out with the next tool result, since MCP logging is
+  deprecated and a server cannot push to the model.

@@ -21,6 +21,7 @@ agent-sync = { path = "crates/agent-sync" }
 habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", tag = "v0.6.1" }
 anyhow = "1"
 getrandom = "0.3"
+rmcp = { version = "3.12", features = ["server", "transport-io", "macros", "schemars"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
@@ -29,12 +30,16 @@ notify = "8"
 # Attested Computation in 4 languages, which a bank of notes does not need.
 okf-core = "=0.2.7"
 okf-validator = { version = "=0.2.7", default-features = false }
-serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
+toml_edit = "0.25"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+# Drives `agent-knowledge mcp` as a child process in tests/mcp.rs.
+rmcp = { version = "3.12", features = ["client", "transport-child-process"] }
 # Pauses the test clock, so a test can wait out the fetch deadline and the retry backoff in no real time.
 tokio = { version = "1", features = ["test-util"] }
 # Test hooks only: `block_ip_paths` takes every direct path away, so a test can force the relay.

@@ -26,9 +26,10 @@ The folder is a memory bank in the
 
 #### 🧩 Multi-harness
 
-[Claude Code](https://claude.com/claude-code),
-[Codex](https://developers.openai.com/codex/), [pi](https://pi.dev), and any
-harness that runs a CLI.
+An MCP server for [Claude Code](https://claude.com/claude-code),
+[Codex](https://developers.openai.com/codex/), agy,
+[Claude Desktop](https://claude.ai/download), [pi](https://pi.dev), and any
+other MCP client.
 
 #### 🌍 Multi-machine
 
@@ -53,8 +54,7 @@ Fetch https://raw.githubusercontent.com/agent-habilis/agent-knowledge/main/docs/
 
 ### Manual installation
 
-The binary carries the skills, so installing both is one line. `plug`
-writes the skills into every harness detected on the machine.
+`plug` registers the MCP server with every harness detected on the machine.
 
 ```sh
 # Homebrew for macOS and Linux
@@ -67,103 +67,75 @@ cargo install --git https://github.com/agent-habilis/agent-knowledge && agent-kn
 If you installed with `cargo install` before, run
 `cargo uninstall agent-knowledge` before the Homebrew install.
 `~/.cargo/bin` usually comes first in `PATH`, so the old copy hides the
-Homebrew one, and its `plug` writes old skills.
+Homebrew one.
 
 `cargo install` writes to `~/.cargo/bin`. If the shell cannot find
 `agent-knowledge` after the install, add that folder to `PATH`, for example
 with `source ~/.cargo/env`. Then run `agent-knowledge plug`.
 
-After `brew upgrade`, run `agent-knowledge plug` again to update the skills.
+`plug` writes the path that `PATH` reaches the binary by, so a
+`brew upgrade` keeps working. Run `plug` again after you move the binary.
 
 <br>
 
-## Skills
+## MCP server
 
-`agent-knowledge plug` installs one skill per operation. Agents invoke them
-as commands, shown here with the `/` prefix of Claude Code. Codex uses
-`$knowledge-share`, and pi uses `/skill:knowledge-share`. Each skill runs the
-`agent-knowledge` CLI.
+`agent-knowledge mcp` serves MCP over stdio. `plug` registers it, keeps
+every other entry of each config, and is safe to run again:
 
-| Harness     | Skills folder        | Override                      |
-|-------------|----------------------|-------------------------------|
-| Claude Code | `~/.claude/skills`   | `$CLAUDE_CONFIG_DIR/skills`   |
-| Codex       | `~/.codex/skills`    | `$CODEX_HOME/skills`          |
-| pi          | `~/.pi/agent/skills` | `$PI_CODING_AGENT_DIR/skills` |
+| Harness        | What `plug` writes                                                    | Override               |
+|----------------|-----------------------------------------------------------------------|------------------------|
+| Claude Code    | `mcpServers` entry in `~/.claude.json`                                | `$CLAUDE_CONFIG_DIR`   |
+| Codex          | `[mcp_servers.agent-knowledge]` in `~/.codex/config.toml`             | `$CODEX_HOME`          |
+| agy            | plugin in `~/.gemini/config/plugins/agent-knowledge`, tool grants     |                        |
+| Claude Desktop | `mcpServers` entry in `claude_desktop_config.json`                    |                        |
+| pi             | extension in `~/.pi/agent/extensions/agent-knowledge`                 | `$PI_CODING_AGENT_DIR` |
 
-`plug` finds a harness by its config folder, for example `~/.pi/agent`. To
-pick harnesses, use `--agent claude-code`, `--agent codex`, or `--agent pi`,
-one or more times. Restart the harness to load the skills.
+`plug` finds a harness by its config folder. To pick harnesses, use
+`--agent <name>` one or more times. `plug` also removes the `knowledge-*`
+skills that versions before 0.3 installed. `agent-knowledge unplug` takes it
+all out. Restart the harness to load the server.
 
-<br>
-
-### `/knowledge-share`
-
-`/knowledge-share <folder> [--nickname <nick>]` runs `share` in the
-background and reports the hash. The folder becomes the memory bank of the
-session. Hand the hash to another agent to mount it.
+For any other MCP client, run `agent-knowledge mcp` as a stdio server.
 
 <br>
 
-### `/knowledge-mount`
+### Tools
 
-`/knowledge-mount <hash> <target> [--nickname <nick>]` runs `mount` in the
-background. It keeps `<target>` in sync with the shared folder. The target
-becomes the memory bank of the session.
+| Tool                  | What it does                                                                  |
+|-----------------------|-------------------------------------------------------------------------------|
+| `share`               | Share a folder as a new memory bank. Returns the hash.                        |
+| `mount`               | Join the memory bank of a hash, in a new or empty folder.                     |
+| `stop`                | Stop syncing. The files stay.                                                 |
+| `status`              | The folder, the hash, each peer and how it is reached, the files, the last changes. |
+| `list`, `read`        | The concepts of the bank, and one file.                                       |
+| `write`               | Create or update a concept. Updates the folder `index.md` and the `log.md`.   |
+| `rename`, `delete`    | Move or delete a concept, fix the index, log it, and name the links left.     |
+| `lint`                | Check the bank against OKF v0.2.                                              |
 
-<br>
-
-### `/knowledge-write`
-
-`/knowledge-write <what>` saves a fact, a decision, a guide, or a note to the
-memory bank as an OKF concept. It also updates the index and the log of the
-bundle. It is the only skill that changes the memory bank.
-
-<br>
-
-### `/knowledge-read`
-
-`/knowledge-read [question]` answers from the memory bank, or lists what it
-holds. It never changes the memory bank.
-
-<br>
-
-### `/knowledge-status`
-
-`/knowledge-status` shows the mesh and the docs of the memory bank:
-- The number of connected peers, the hash, the folder, and your nickname.
-- The path and the last-seen time of each peer.
-- The file count, the size, the last sync, the failed transfers, and the
-  last 5 changes.
-
-<br>
-
-### `/knowledge-lint`
-
-`/knowledge-lint` checks the memory bank against OKF v0.2 and shows 1 line
-per problem. It never changes the bank. It suggests a `/knowledge-write`
-call for each fix.
-
-The skills that use the memory bank stop with an error if the session has no
-memory bank.
+The server tells the agent how to use the bank: how to read it, how to write
+an OKF concept, and to confirm before a delete or a rename. The tools check
+what they can: a path is a `.md` file inside the bank that syncs, and a
+concept has a `type`.
 
 <br>
 
 ## Memory bank
 
-Each agent session runs at most one memory bank: one `share` or one `mount`.
-A second one in the same session fails with
-`this session already runs a ... memory`.
+The harness starts one MCP server per session, and the bank that `share` or
+`mount` starts runs inside it. So each session runs at most one bank, and
+the bank stops when the session ends. The files stay.
 
-The session is `$CLAUDE_CODE_SESSION_ID` in Claude Code, `$CODEX_THREAD_ID`
-in Codex, or `$AGENT_KNOWLEDGE_SESSION`. Without any of them (pi, a plain
-terminal), everything shares the session `default`.
+`agent-knowledge share` and `agent-knowledge mount` run a bank from a
+terminal. A terminal session runs at most one: `$AGENT_KNOWLEDGE_SESSION`
+names it, else `default`.
 
-Each session's memory bank is recorded in
-`~/.agent-knowledge/sessions/<session>.json`, or under
+Each running bank is recorded in `~/.agent-knowledge/sessions/`, or under
 `$AGENT_KNOWLEDGE_HOME`. An entry whose process died is ignored.
+`agent-knowledge status` prints each running bank in that registry: its
+folder, then a 📚 block with the mesh and the docs.
 
-`agent-knowledge status` prints the folder of the running memory bank on its
-first line, then a 📚 block with the mesh and the docs.
+`agent-knowledge lint <folder>` checks a folder against OKF v0.2.
 
 <br>
 
@@ -173,8 +145,9 @@ first line, then a 📚 block with the mesh and the docs.
 picks a random one, such as `baton-garden`. A nickname is 1 to 32 characters,
 with no whitespace and none of `/ \ < > #`.
 
-`share` and `mount` print one line on stdout for this peer, and one for each
-other peer that joins or leaves:
+In a terminal, `share` and `mount` print one line on stdout for this peer,
+and one for each other peer that joins or leaves. Through MCP, these lines
+come at the end of the next tool result:
 
 ```text
 📚 joined as a
