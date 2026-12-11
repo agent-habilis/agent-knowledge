@@ -132,7 +132,7 @@ names it, else `default`.
 
 Each running bank is recorded in `~/.agent-knowledge/sessions/`, or under
 `$AGENT_KNOWLEDGE_HOME`. An entry whose process died is ignored.
-`agent-knowledge status` prints each running bank on this machine: its
+`agent-knowledge status` prints each running bank in that registry: its
 folder, then a 📚 block with the mesh and the docs.
 
 `agent-knowledge lint <folder>` checks a folder against OKF v0.2.

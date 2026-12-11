@@ -46,7 +46,7 @@ enum Command {
         #[arg(long = "agent", value_enum)]
         agents: Vec<Agent>,
     },
-    /// Print the folder and status of each memory that runs on this machine, or fail if none does.
+    /// Print the folder and status of each memory in the registry, or fail if none runs.
     Status,
     /// Serve MCP over stdio for an agent harness. A bank that the share or mount tool starts runs in this
     /// process and stops with it.

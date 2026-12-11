@@ -16,8 +16,13 @@ session you run in.
 
 ## 1. Install the binary
 
-Run `agent-knowledge --version` first. If it succeeds, the binary is already
-there. Go to step 2.
+Run `agent-knowledge mcp --instructions` first. If it prints text, the binary
+is there and serves MCP. Go to step 2.
+
+If `agent-knowledge` is there but the command fails, the binary is older than
+0.3 and has no MCP server. Upgrade it: `brew upgrade agent-knowledge`, or
+`cargo install --force --git https://github.com/agent-habilis/agent-knowledge`.
+Then run the check again.
 
 If not, and the machine runs macOS or Linux with Homebrew:
 
@@ -37,7 +42,7 @@ Rust toolchain and takes a few minutes. If neither `brew` nor `cargo` is on
 the `PATH`, stop and tell the user to install one of them. Do not fetch a
 release tarball by hand.
 
-`cargo install` writes to `~/.cargo/bin`. If `agent-knowledge --version`
+`cargo install` writes to `~/.cargo/bin`. If `agent-knowledge mcp --instructions`
 still fails after the install, that folder is not on the `PATH`. Say so, and
 give the user the line to add to their shell profile.
 
@@ -62,8 +67,11 @@ harness. Find the line of **your own** harness before you continue:
   - Codex: `CODEX_HOME`
   - pi: `PI_CODING_AGENT_DIR`
 
-  If your harness still has no line, and it is an MCP client, tell the user
-  to add `agent-knowledge mcp` as a stdio MCP server, and stop.
+  If your harness still has no line, tell the user, and stop. For pi, give
+  the folder of the pi config it runs with: pi reads no MCP config file, so
+  `PI_CODING_AGENT_DIR` must point there for `plug` to install the extension.
+  For any other MCP client, tell the user to add `agent-knowledge mcp` as a
+  stdio MCP server.
 
 ## 3. Tell the user how to load the server
 

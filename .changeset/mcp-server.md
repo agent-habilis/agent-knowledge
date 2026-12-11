@@ -10,5 +10,5 @@ it stops with the session. `write`, `rename`, and `delete` keep each folder's `i
 up to date.
 
 `plug` now registers the server with Claude Code, Codex, agy, Claude Desktop, and pi, and removes the
-`knowledge-*` skills. `unplug` takes it out. `status` lists every running bank on the machine. The CLI no longer
+`knowledge-*` skills. `unplug` takes it out. `status` lists every running bank in the registry (`~/.agent-knowledge`, or `$AGENT_KNOWLEDGE_HOME`). The CLI no longer
 reads `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`.
