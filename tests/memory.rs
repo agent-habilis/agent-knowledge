@@ -20,13 +20,11 @@ fn dead_pid() -> u32 {
 }
 
 #[test]
-fn session_id_comes_from_the_agent_env() {
-    let all =
-        [("CLAUDE_CODE_SESSION_ID", "claude-1"), ("CODEX_THREAD_ID", "codex-1"), ("AGENT_KNOWLEDGE_SESSION", "own-1")];
+fn session_id_comes_from_the_env() {
+    let own = [("CLAUDE_CODE_SESSION_ID", "claude-1"), ("AGENT_KNOWLEDGE_SESSION", "own-1")];
 
-    assert_eq!(memory::session_id(env_from(&all)).unwrap(), "claude-1");
-    assert_eq!(memory::session_id(env_from(&all[1..])).unwrap(), "codex-1");
-    assert_eq!(memory::session_id(env_from(&all[2..])).unwrap(), "own-1");
+    assert_eq!(memory::session_id(env_from(&own)).unwrap(), "own-1");
+    assert_eq!(memory::session_id(env_from(&own[..1])).unwrap(), "default", "a harness variable is not read");
     assert_eq!(memory::session_id(env_from(&[])).unwrap(), "default");
 }
 

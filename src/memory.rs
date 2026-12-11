@@ -1,4 +1,4 @@
-//! One memory per agent session: a registry of the share or mount each session runs.
+//! One memory per session: a registry of the share or mount each terminal session or MCP server runs.
 //!
 //! An entry is `<registry>/<session>.json` holding `{pid, kind, folder}`. The
 //! entry counts only while its process is alive, so a memory killed without a
@@ -11,9 +11,10 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
-/// Env vars that name the agent session, most specific first.
-const SESSION_VARS: [&str; 3] = ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "AGENT_KNOWLEDGE_SESSION"];
-/// The session of an agent that exposes no session id, and of a plain terminal.
+/// The env var that names a terminal session. An agent session runs its bank in its MCP server, which
+/// registers under its own pid, so no harness variable is read.
+const SESSION_VAR: &str = "AGENT_KNOWLEDGE_SESSION";
+/// The session of a terminal that names none.
 const DEFAULT_SESSION: &str = "default";
 const MAX_SESSION_ID_LEN: usize = 128;
 
@@ -50,10 +51,7 @@ pub struct Memory {
 
 /// The current agent session. The id becomes a file name, so it is checked.
 pub fn session_id(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<String> {
-    let id = SESSION_VARS
-        .iter()
-        .find_map(|var| env(var).filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| DEFAULT_SESSION.to_owned());
+    let id = env(SESSION_VAR).filter(|value| !value.is_empty()).unwrap_or_else(|| DEFAULT_SESSION.to_owned());
     let safe = id.len() <= MAX_SESSION_ID_LEN && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !safe {
         bail!("unsafe session id {id:?}: use letters, digits, '-' and '_' only");

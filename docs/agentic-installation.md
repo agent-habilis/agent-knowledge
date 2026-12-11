@@ -9,8 +9,8 @@ run them.** Step 3 is the only exception: only the user can reload the
 session you run in.
 
 - Install the `agent-knowledge` binary.
-- Install the Agent Skills into every harness on this machine.
-- Tell the user how to load them into the running session.
+- Register its MCP server with every harness on this machine.
+- Tell the user how to load it into the running session.
 
 ---
 
@@ -41,23 +41,17 @@ release tarball by hand.
 still fails after the install, that folder is not on the `PATH`. Say so, and
 give the user the line to add to their shell profile.
 
-## 2. Install the Agent Skills
+## 2. Register the MCP server
 
 ```sh
 agent-knowledge plug
 ```
 
-This installs one skill per operation into every harness detected on the
-machine: `knowledge-share`, `knowledge-mount`, `knowledge-write`,
-`knowledge-read`, `knowledge-status`, and `knowledge-lint`. The skills are embedded in the
-binary, so nothing is downloaded.
-
-An older binary embeds fewer skills. The report lists only the skills that
-`plug` wrote.
+This registers the `agent-knowledge mcp` server with every harness detected
+on the machine, and removes the `knowledge-*` skills of older versions.
 
 `plug` prints one `installed <harness> <path>` line for each detected
-harness. It prints nothing for a harness that it does not detect. Find the
-line of **your own** harness before you continue:
+harness. Find the line of **your own** harness before you continue:
 
 - If the line is there, go to step 3.
 - If `plug` prints `no agent detected`, no harness has a config folder on
@@ -68,31 +62,26 @@ line of **your own** harness before you continue:
   - Codex: `CODEX_HOME`
   - pi: `PI_CODING_AGENT_DIR`
 
-  If your harness still has no line, tell the user, and stop.
+  If your harness still has no line, and it is an MCP client, tell the user
+  to add `agent-knowledge mcp` as a stdio MCP server, and stop.
 
-## 3. Tell the user how to load the skills
+## 3. Tell the user how to load the server
 
-Most harnesses read skills from disk once, when a session starts. So the
-session you run in cannot see the skills you just wrote. Only the user can do
-this step. Find your own harness in this list, and give the user *only* that
-item's instruction. Do not list the other items. Do not guess your harness from
+A harness starts its MCP servers when a session starts, so the session you
+run in cannot see the server yet. Find your own harness in this list, and
+give the user *only* that item's instruction. Do not guess your harness from
 your model: the harness is the product that hosts you, not the model vendor.
 
-- **Claude Code:** the skills are in `~/.claude/skills`. To load them, run
-  `/reload-skills`. Commands look like `/knowledge-share`.
-- **pi:** the skills are in `~/.pi/agent/skills`. To load them, run
-  `/reload`. Commands look like `/skill:knowledge-share`.
-- **Codex:** the skills are in `~/.codex/skills`. To load them, restart
-  Codex. Commands look like `$knowledge-share`.
+- **Claude Code:** start a new session, or run `/mcp` to connect it.
+- **Codex, agy, Claude Desktop:** restart the app.
+- **pi:** run `/reload`.
 
 ---
 
-When you are done, report to the user. Fill in the real values, and use the
-command prefix of your harness from the list above. List only the skill
-folders that are in the skills path of your harness, for example
-`ls ~/.claude/skills | grep '^knowledge-'`. Write the report as
-plain Markdown. **The fence below only marks the template in this document.
-It is not part of the output.** Write the lines bare, never in a code fence:
+When you are done, report to the user. Fill in the real values. Write the
+report as plain Markdown. **The fence below only marks the template in this
+document. It is not part of the output.** Write the lines bare, never in a
+code fence:
 
 ```markdown
 **agent-knowledge installed**
@@ -100,17 +89,13 @@ It is not part of the output.** Write the lines bare, never in a code fence:
 ✅ binary
    `<version>` · `<path>`
 
-✅ skills installation
+✅ MCP server
    <harness> · `<path>`
 
-✅ new skills
-  `<skill-1>` · brief description
-  `<skill-2>` · brief description
+⚡ <how to load it, from step 3>
 
-⚡ <how to load them, from step 3>
-
-Share a folder with `<knowledge-share>`, then hand the hash to any other
-agent to mount it.
+Then ask me to share a folder as a memory bank, and hand the hash to any
+other agent to mount it.
 ```
 
 These instructions are published at
