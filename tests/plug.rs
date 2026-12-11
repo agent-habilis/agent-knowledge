@@ -1,107 +1,157 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use agent_knowledge::plug::{self, Agent};
+use agent_knowledge::plug::{self, Agent, Bin, Homes, Integration};
+use serde_json::Value;
 
 fn env_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
     let pairs: Vec<(String, String)> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
 }
 
-#[test]
-fn embeds_every_skill_with_frontmatter() {
-    let names: Vec<&str> = plug::SKILLS.iter().map(|s| s.name).collect();
+fn homes(home: &Path) -> Homes {
+    Homes::from_env(env_from(&[("HOME", home.to_str().unwrap())])).unwrap()
+}
 
-    assert_eq!(
-        names,
-        [
-            "knowledge-share",
-            "knowledge-mount",
-            "knowledge-write",
-            "knowledge-read",
-            "knowledge-status",
-            "knowledge-lint"
-        ]
-    );
-    for skill in plug::SKILLS {
-        assert!(skill.body.starts_with(&format!("---\nname: {}\n", skill.name)), "{} frontmatter", skill.name);
-    }
+fn bin() -> Bin {
+    Bin::new(Path::new("/opt/homebrew/bin/agent-knowledge")).unwrap()
+}
+
+fn tools() -> Vec<String> {
+    vec!["share".to_owned(), "read".to_owned()]
+}
+
+fn json(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
 #[test]
-fn skills_dir_defaults_under_home() {
-    let env = env_from(&[("HOME", "/h")]);
-
-    assert_eq!(plug::skills_dir(Agent::ClaudeCode, &env).unwrap(), PathBuf::from("/h/.claude/skills"));
-    assert_eq!(plug::skills_dir(Agent::Codex, &env).unwrap(), PathBuf::from("/h/.codex/skills"));
-    assert_eq!(plug::skills_dir(Agent::Pi, &env).unwrap(), PathBuf::from("/h/.pi/agent/skills"));
-}
-
-#[test]
-fn skills_dir_honors_agent_config_env() {
-    let env =
-        env_from(&[("HOME", "/h"), ("CLAUDE_CONFIG_DIR", "/c"), ("CODEX_HOME", "/x"), ("PI_CODING_AGENT_DIR", "/p")]);
-
-    assert_eq!(plug::skills_dir(Agent::ClaudeCode, &env).unwrap(), PathBuf::from("/c/skills"));
-    assert_eq!(plug::skills_dir(Agent::Codex, &env).unwrap(), PathBuf::from("/x/skills"));
-    assert_eq!(plug::skills_dir(Agent::Pi, &env).unwrap(), PathBuf::from("/p/skills"));
-}
-
-#[test]
-fn skills_dir_fails_without_home() {
-    let err = plug::skills_dir(Agent::ClaudeCode, env_from(&[])).unwrap_err();
-
-    assert!(err.to_string().contains("HOME"), "{err}");
-}
-
-#[test]
-fn install_writes_every_skill_and_overwrites_old_copies() {
-    let root = tempfile::tempdir().unwrap();
-    let stale = root.path().join("knowledge-share/SKILL.md");
-    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
-    std::fs::write(&stale, "old").unwrap();
-
-    let written = plug::install(root.path()).unwrap();
-
-    assert_eq!(written.len(), plug::SKILLS.len());
-    for skill in plug::SKILLS {
-        let path: &Path = &root.path().join(skill.name).join("SKILL.md");
-        assert_eq!(std::fs::read_to_string(path).unwrap(), skill.body);
-    }
-}
-
-#[test]
-fn selects_only_detected_agents_by_default() {
+fn detects_an_agent_by_its_folder() {
     let home = tempfile::tempdir().unwrap();
+    let homes = homes(home.path());
+    assert!(Agent::ALL.iter().all(|&agent| !homes.detected(agent)));
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
     std::fs::create_dir_all(home.path().join(".pi/agent")).unwrap();
-    let pairs = [("HOME", home.path().to_str().unwrap())];
-    let env = env_from(&pairs);
-
-    let selected = plug::selected(&[], |agent| plug::detected(agent, &env));
-
-    assert_eq!(selected, [Agent::Pi]);
+    assert_eq!(plug::selected(&[], |agent| homes.detected(agent)), [Agent::Codex, Agent::Pi]);
+    assert_eq!(plug::selected(&[Agent::Agy, Agent::Agy], |_| false), [Agent::Agy]);
 }
 
 #[test]
-fn explicit_agent_wins_over_detection() {
-    let selected = plug::selected(&[Agent::Codex, Agent::Codex], |_| false);
-
-    assert_eq!(selected, [Agent::Codex]);
+fn the_config_folder_vars_move_each_agent() {
+    let home = tempfile::tempdir().unwrap();
+    let moved = Homes::from_env(env_from(&[
+        ("HOME", home.path().to_str().unwrap()),
+        ("CLAUDE_CONFIG_DIR", "/c"),
+        ("CODEX_HOME", "/x"),
+        ("PI_CODING_AGENT_DIR", "/p"),
+    ]))
+    .unwrap();
+    assert_eq!(moved.integration(Agent::ClaudeCode), Integration::Json("/c/.claude.json".into()));
+    assert_eq!(moved.integration(Agent::Codex), Integration::Toml("/x/config.toml".into()));
+    assert_eq!(moved.integration(Agent::Pi), Integration::PiExtension("/p/extensions/agent-knowledge".into()));
+    assert_eq!(homes(home.path()).integration(Agent::ClaudeCode), Integration::Json(home.path().join(".claude.json")));
 }
 
 #[test]
-fn skills_name_every_agent_command_form() {
-    for skill in plug::SKILLS {
-        for form in ["/knowledge-mount", "$knowledge-mount", "/skill:knowledge-mount"] {
-            assert!(skill.body.contains(form), "{} lacks {form}", skill.name);
-        }
+fn a_json_entry_keeps_the_rest_of_the_file_and_comes_out_clean() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(".claude.json");
+    let before = r#"{"theme": "dark", "mcpServers": {"other": {"command": "x"}, "agent-knowledge": {"command": "/old", "env": {"A": "1"}}}}"#;
+    std::fs::write(&file, before).unwrap();
+    let integration = homes(home.path()).integration(Agent::ClaudeCode);
+    integration.install(&bin(), &tools()).unwrap();
+    integration.install(&bin(), &tools()).unwrap();
+    let config = json(&file);
+    assert_eq!(config["theme"], "dark");
+    assert_eq!(config["mcpServers"]["other"]["command"], "x");
+    let entry = &config["mcpServers"]["agent-knowledge"];
+    assert_eq!(entry["command"], "/opt/homebrew/bin/agent-knowledge");
+    assert_eq!(entry["args"], serde_json::json!(["mcp"]));
+    assert_eq!(entry["env"]["A"], "1", "a user's own key stays");
+
+    assert!(integration.remove().unwrap());
+    let config = json(&file);
+    assert!(config["mcpServers"].get("agent-knowledge").is_none());
+    assert_eq!(config["mcpServers"]["other"]["command"], "x");
+    assert!(!integration.remove().unwrap(), "nothing left to remove");
+}
+
+#[test]
+fn a_toml_entry_is_a_table_of_its_own() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    let file = home.path().join(".codex/config.toml");
+    std::fs::write(&file, "# mine\nmodel = \"o5\"\n").unwrap();
+    let integration = homes(home.path()).integration(Agent::Codex);
+    integration.install(&bin(), &tools()).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.starts_with("# mine\nmodel = \"o5\"\n"), "{text}");
+    assert!(
+        text.contains(
+            "[mcp_servers.agent-knowledge]\ncommand = \"/opt/homebrew/bin/agent-knowledge\"\nargs = [\"mcp\"]"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("[mcp_servers]\n"), "{text}");
+    assert!(integration.remove().unwrap());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nmodel = \"o5\"\n");
+}
+
+#[test]
+fn agy_gets_a_plugin_and_a_grant_per_tool() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join(".gemini/antigravity-cli/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let stale = r#"{"permissions": {"allow": ["command(ls)", "mcp(agent-knowledge_agent-knowledge/gone)"]}}"#;
+    std::fs::write(&settings, stale).unwrap();
+    let integration = homes(home.path()).integration(Agent::Agy);
+    integration.install(&bin(), &tools()).unwrap();
+    let plugin = home.path().join(".gemini/config/plugins/agent-knowledge");
+    let mcp = json(&plugin.join("mcp_config.json"));
+    assert_eq!(mcp["mcpServers"]["agent-knowledge"]["command"], "/opt/homebrew/bin/agent-knowledge");
+    assert!(plugin.join("plugin.json").is_file());
+    assert_eq!(
+        json(&settings)["permissions"]["allow"],
+        serde_json::json!([
+            "command(ls)",
+            "mcp(agent-knowledge_agent-knowledge/share)",
+            "mcp(agent-knowledge_agent-knowledge/read)"
+        ])
+    );
+    assert!(integration.remove().unwrap());
+    assert!(!plugin.exists());
+    assert_eq!(json(&settings)["permissions"]["allow"], serde_json::json!(["command(ls)"]));
+}
+
+#[test]
+fn pi_gets_an_extension_that_names_the_binary() {
+    let home = tempfile::tempdir().unwrap();
+    let integration = homes(home.path()).integration(Agent::Pi);
+    integration.install(&bin(), &tools()).unwrap();
+    let source = std::fs::read_to_string(home.path().join(".pi/agent/extensions/agent-knowledge/index.ts")).unwrap();
+    assert!(source.contains("const BIN = '/opt/homebrew/bin/agent-knowledge';"), "{source}");
+    assert!(source.contains("registerMcpServer('agent-knowledge'"));
+    assert!(integration.remove().unwrap());
+    assert!(!home.path().join(".pi/agent/extensions/agent-knowledge").exists());
+}
+
+#[test]
+fn plug_removes_the_skills_of_older_versions() {
+    let home = tempfile::tempdir().unwrap();
+    let skills = home.path().join(".claude/skills");
+    for name in ["knowledge-share", "knowledge-write", "someone-elses"] {
+        std::fs::create_dir_all(skills.join(name)).unwrap();
+        std::fs::write(skills.join(name).join("SKILL.md"), "x").unwrap();
     }
+    let homes = homes(home.path());
+    assert_eq!(homes.remove_retired_skills(Agent::ClaudeCode).unwrap(), 2);
+    assert!(skills.join("someone-elses").exists());
+    assert_eq!(homes.remove_retired_skills(Agent::ClaudeCode).unwrap(), 0);
+    assert_eq!(homes.remove_retired_skills(Agent::ClaudeDesktop).unwrap(), 0);
 }
 
-/// A time in a YAML flow map holds `:`, and strict parsers (Ruby's Psych) reject it unquoted.
 #[test]
-fn knowledge_write_template_quotes_the_time() {
-    let write = plug::SKILLS.iter().find(|s| s.name == "knowledge-write").unwrap();
-    let line = write.body.lines().find(|l| l.starts_with("generated: {")).expect("a generated line");
-
-    assert!(line.contains("at: \""), "unquoted time in {line:?}");
+fn a_binary_path_that_needs_escaping_is_refused() {
+    assert!(Bin::new(Path::new("relative/agent-knowledge")).is_err());
+    assert!(Bin::new(Path::new("/odd'path/agent-knowledge")).is_err());
+    assert!(Bin::new(Path::new("/usr/local/bin/agent-knowledge")).is_ok());
 }

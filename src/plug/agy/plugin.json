@@ -1,0 +1,14 @@
+{
+  "name": "agent-knowledge",
+  "displayName": "Knowledge",
+  "description": "A memory bank of OKF concepts that syncs live with other agents, through the agent-knowledge MCP tools.",
+  "suggestedPrompts": [
+    "Share this folder as a memory bank and give me its hash",
+    "Mount the memory bank hash I paste next",
+    "Save what we decided as a concept in the memory bank"
+  ],
+  "version": "0.1.0",
+  "author": { "name": "agent-habilis", "url": "https://github.com/agent-habilis" },
+  "homepage": "https://github.com/agent-habilis/agent-knowledge",
+  "repository": "https://github.com/agent-habilis/agent-knowledge"
+}

@@ -260,7 +260,7 @@ impl Server {
     }
 }
 
-#[tool_router]
+#[tool_router(vis = "pub(crate)")]
 impl Server {
     #[tool(
         description = "Share a folder as a new memory bank and return its hash. The folder syncs live, both ways, with every peer that mounts the hash, until this session ends or `stop`. Fails if this session already runs a bank."
@@ -392,6 +392,11 @@ impl ServerHandler for Server {
         config.instructions = Some(INSTRUCTIONS.to_owned());
         config
     }
+}
+
+/// The name of every tool, for the harnesses that grant each one by name.
+pub fn tool_names() -> Vec<String> {
+    Server::tool_router().list_all().into_iter().map(|tool| tool.name.into_owned()).collect()
 }
 
 /// Serve MCP on stdin and stdout until the client goes, then stop the bank.

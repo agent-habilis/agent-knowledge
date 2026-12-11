@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use agent_knowledge::lint;
 use agent_knowledge::memory::{self, Claim, Kind, Memory};
-use agent_knowledge::plug::{self, Agent};
+use agent_knowledge::plug::{self, Agent, Bin, Homes};
 use agent_knowledge::status::{self, Status};
 use agent_knowledge::sync::{self, Options, Presence, Ready};
 use anyhow::{Context, bail};
@@ -33,9 +33,16 @@ enum Command {
         #[arg(long)]
         nickname: Option<String>,
     },
-    /// Copy the knowledge-share and knowledge-mount skills into each agent's skills folder.
+    /// Register the agent-knowledge MCP server with each agent harness, and remove the skills of older
+    /// versions. Safe to run again.
     Plug {
         /// Agent to plug into. Repeat for more than one. Default: every detected agent.
+        #[arg(long = "agent", value_enum)]
+        agents: Vec<Agent>,
+    },
+    /// Take the agent-knowledge MCP server out of each agent harness.
+    Unplug {
+        /// Agent to unplug from. Repeat for more than one. Default: every agent.
         #[arg(long = "agent", value_enum)]
         agents: Vec<Agent>,
     },
@@ -64,12 +71,12 @@ fn notice(presence: &Presence) -> String {
     }
 }
 
-/// Stdout, not stderr: the skills relay every `📚` line on stdout into the chat.
+/// Stdout, not stderr: the `📚` lines are what a terminal user reads.
 fn print_nickname(nick: &str) {
     println!("{EMOJI} joined as {nick}");
 }
 
-/// Print another peer's join or leave notice on stdout, for the skills to relay.
+/// Print another peer's join or leave notice on stdout.
 fn print_presence(presence: Presence) {
     println!("{}", notice(&presence));
 }
@@ -119,20 +126,40 @@ fn run_lint(folder: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_plug(explicit: Vec<Agent>) -> anyhow::Result<()> {
-    let env = |key: &str| std::env::var(key).ok();
-    let agents = plug::selected(&explicit, |agent| plug::detected(agent, env));
+fn run_plug(explicit: &[Agent]) -> anyhow::Result<()> {
+    let homes = Homes::from_env(env)?;
+    let agents = plug::selected(explicit, |agent| homes.detected(agent));
     if agents.is_empty() {
-        println!("no agent detected · use --agent claude-code|codex|pi");
+        println!("no agent detected · use --agent claude-code|codex|agy|claude-desktop|pi");
     }
+    let bin = Bin::resolve()?;
+    let tools = agent_knowledge::mcp::tool_names();
     for agent in agents {
-        if !plug::detected(agent, env) {
+        if !homes.detected(agent) {
             println!("skipped\t{}\tnot detected", agent.label());
             continue;
         }
-        let root = plug::skills_dir(agent, env)?;
-        plug::install(&root)?;
-        println!("installed\t{}\t{}", agent.label(), root.display());
+        let integration = homes.integration(agent);
+        integration.install(&bin, &tools)?;
+        println!("installed\t{}\t{}", agent.label(), integration.path().display());
+        let retired = homes.remove_retired_skills(agent)?;
+        if retired > 0 {
+            println!("removed\t{}\t{retired} old skills", agent.label());
+        }
+    }
+    Ok(())
+}
+
+fn run_unplug(explicit: &[Agent]) -> anyhow::Result<()> {
+    let homes = Homes::from_env(env)?;
+    let agents = plug::selected(explicit, |_| true);
+    for agent in agents {
+        let integration = homes.integration(agent);
+        let removed = integration.remove()?;
+        let retired = homes.remove_retired_skills(agent)?;
+        if removed || retired > 0 {
+            println!("removed\t{}\t{}", agent.label(), integration.path().display());
+        }
     }
     Ok(())
 }
@@ -169,7 +196,8 @@ async fn main() -> anyhow::Result<()> {
             let options = Options { root: target.clone(), mesh: Some(hash), nickname, status_file };
             sync::run(options, on_ready, print_presence, shutdown).await
         }
-        Command::Plug { agents } => run_plug(agents),
+        Command::Plug { agents } => run_plug(&agents),
+        Command::Unplug { agents } => run_unplug(&agents),
         Command::Status => status(),
         Command::Mcp { instructions: true } => {
             print!("{}", agent_knowledge::mcp::INSTRUCTIONS);
