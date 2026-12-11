@@ -1,3 +1,4 @@
+pub mod bank;
 mod events;
 pub mod host;
 pub mod lint;

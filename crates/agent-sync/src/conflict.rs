@@ -72,7 +72,7 @@ pub fn is_copy(path: &str) -> bool {
 
 /// Unix seconds to (year, month, day, hour, minute, second) in UTC, without a clock or a crate.
 /// Howard Hinnant's `civil_from_days`.
-fn civil_utc(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+pub fn civil_utc(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = unix_secs.div_euclid(86_400);
     let secs = unix_secs.rem_euclid(86_400);
     let z = days + 719_468;
