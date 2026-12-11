@@ -41,6 +41,13 @@ enum Command {
     },
     /// Print the folder of this agent session's memory, or fail if it runs none.
     Status,
+    /// Serve MCP over stdio for an agent harness. A bank that the share or mount tool starts runs in this
+    /// process and stops with it.
+    Mcp {
+        /// Print the server instructions and exit.
+        #[arg(long)]
+        instructions: bool,
+    },
     /// Check a folder against OKF v0.2 and print 1 line per problem. Never changes a file. Fails if the folder
     /// has an error.
     Lint { folder: PathBuf },
@@ -158,6 +165,11 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Plug { agents } => run_plug(agents),
         Command::Status => status(),
+        Command::Mcp { instructions: true } => {
+            print!("{}", agent_knowledge::mcp::INSTRUCTIONS);
+            Ok(())
+        }
+        Command::Mcp { instructions: false } => agent_knowledge::mcp::run(memory::registry_dir(env)?).await,
         Command::Lint { folder } => run_lint(&folder),
     }
 }

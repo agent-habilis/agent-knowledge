@@ -21,6 +21,7 @@ agent-sync = { path = "crates/agent-sync" }
 habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", tag = "v0.6.1" }
 anyhow = "1"
 getrandom = "0.3"
+rmcp = { version = "3.12", features = ["server", "transport-io", "macros", "schemars"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
@@ -36,6 +37,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+# Drives `agent-knowledge mcp` as a child process in tests/mcp.rs.
+rmcp = { version = "3.12", features = ["client", "transport-child-process"] }
 # Pauses the test clock, so a test can wait out the fetch deadline and the retry backoff in no real time.
 tokio = { version = "1", features = ["test-util"] }
 # Test hooks only: `block_ip_paths` takes every direct path away, so a test can force the relay.

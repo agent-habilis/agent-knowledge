@@ -2,6 +2,7 @@ pub mod bank;
 mod events;
 pub mod host;
 pub mod lint;
+pub mod mcp;
 pub mod memory;
 pub mod plug;
 pub mod status;
