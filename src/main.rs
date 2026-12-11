@@ -39,7 +39,7 @@ enum Command {
         #[arg(long = "agent", value_enum)]
         agents: Vec<Agent>,
     },
-    /// Print the folder of this agent session's memory, or fail if it runs none.
+    /// Print the folder and status of each memory that runs on this machine, or fail if none does.
     Status,
     /// Serve MCP over stdio for an agent harness. A bank that the share or mount tool starts runs in this
     /// process and stops with it.
@@ -85,17 +85,23 @@ fn claim(kind: Kind, folder: &Path) -> anyhow::Result<Claim> {
     Claim::acquire(&memory::registry_dir(env)?, &memory::session_id(env)?, entry)
 }
 
-/// Print this session's memory folder on the first line, so the skills can read it there, then
-/// the `📚` status block once the running process has written one.
+/// Print each running memory on this machine: its folder on the first line, then its `📚` status block once
+/// the running process has written one. A memory runs in a terminal (`share`, `mount`) or in an agent's MCP
+/// server.
 fn status() -> anyhow::Result<()> {
-    let session = memory::session_id(env)?;
     let registry = memory::registry_dir(env)?;
-    let Some(running) = memory::current(&registry, &session)? else {
-        bail!("no memory bank in this session ({session}); start one with knowledge-share or knowledge-mount");
-    };
-    println!("{}", running.folder.display());
-    if let Some(state) = Status::read(&memory::status_path(&registry, &session))? {
-        println!("\n{}", status::render(&state, running.kind.as_str(), status::now()));
+    let running = memory::running(&registry)?;
+    if running.is_empty() {
+        bail!("no memory bank runs on this machine; start one with share or mount");
+    }
+    for (index, (session, memory)) in running.iter().enumerate() {
+        if index > 0 {
+            println!();
+        }
+        println!("{}", memory.folder.display());
+        if let Some(state) = Status::read(&memory::status_path(&registry, session))? {
+            println!("\n{}", status::render(&state, memory.kind.as_str(), status::now()));
+        }
     }
     Ok(())
 }

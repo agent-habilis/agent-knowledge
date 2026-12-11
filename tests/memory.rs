@@ -123,3 +123,16 @@ fn memory_of_a_dead_process_is_not_current_and_can_be_replaced() {
 
     assert_eq!(memory::current(dir.path(), "s1").unwrap(), Some(fresh));
 }
+
+#[test]
+fn running_lists_each_live_memory_by_session() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(memory::running(&dir.path().join("missing")).unwrap().is_empty());
+    let live = Memory { pid: std::process::id(), kind: Kind::Share, folder: "/tmp/a".into() };
+    let _a = Claim::acquire(dir.path(), "b-session", live.clone()).unwrap();
+    let _b = Claim::acquire(dir.path(), "a-session", Memory { kind: Kind::Mount, ..live }).unwrap();
+    std::fs::write(dir.path().join("dead.json"), r#"{"pid": 999999999, "kind": "share", "folder": "/x"}"#).unwrap();
+    std::fs::write(dir.path().join("a-session.status.json"), "{}").unwrap();
+    let sessions: Vec<String> = memory::running(dir.path()).unwrap().into_iter().map(|(session, _)| session).collect();
+    assert_eq!(sessions, ["a-session", "b-session"]);
+}

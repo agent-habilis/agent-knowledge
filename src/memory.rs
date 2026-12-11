@@ -77,6 +77,29 @@ pub fn current(dir: &Path, session: &str) -> anyhow::Result<Option<Memory>> {
     Ok(read_entry(&entry_path(dir, session))?.filter(|memory| is_alive(memory.pid)))
 }
 
+/// Every live memory in the registry, by session, sorted by session.
+pub fn running(dir: &Path) -> anyhow::Result<Vec<(String, Memory)>> {
+    let listing = match std::fs::read_dir(dir) {
+        Ok(listing) => listing,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("cannot read {}", dir.display())),
+    };
+    let mut found = Vec::new();
+    for item in listing {
+        let name = item?.file_name();
+        let Some(session) = name.to_str().and_then(|name| name.strip_suffix(".json")) else { continue };
+        if session.ends_with(".status") {
+            continue;
+        }
+        // A bad entry of another session is not this listing's to fail on.
+        if let Ok(Some(memory)) = current(dir, session) {
+            found.push((session.to_owned(), memory));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
+
 /// The status file of `session`'s memory, beside its entry: the running process writes it, and
 /// `agent-knowledge status` reads it.
 pub fn status_path(dir: &Path, session: &str) -> PathBuf {
