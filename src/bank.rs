@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use okf_core::Document;
+use okf_core::concept_id::{ConceptId, is_portable_segment};
 use okf_core::log::Log;
 
 use crate::sync;
@@ -71,6 +72,21 @@ impl BankPath {
             bail!("{} is kept by the bank; write a concept, and the bank updates it", path.0);
         }
         Ok(path)
+    }
+
+    /// The path of a concept a tool creates. Each part is portable (`[A-Za-z0-9_][A-Za-z0-9_.-]*`), so the
+    /// index and log can link to it as it is, with no `#`, space, or parenthesis to encode.
+    fn new_concept(text: &str) -> Result<Self> {
+        let path = Self::concept(text)?;
+        let stem = path.0.strip_suffix(".md").unwrap_or(&path.0);
+        if let Some(part) = stem.split('/').find(|part| !is_portable_segment(part)) {
+            bail!("{part:?} in {path} is not a portable name: use letters, digits, '-', '_', and '.'");
+        }
+        Ok(path)
+    }
+
+    fn concept_id(&self) -> Option<ConceptId> {
+        ConceptId::parse(self.0.strip_suffix(".md")?).ok()
     }
 }
 
@@ -148,6 +164,7 @@ impl Bank {
     /// The text of a concept, an `index.md`, or the `log.md`.
     pub fn read(&self, path: &str) -> Result<String> {
         let path = BankPath::parse(path)?;
+        self.check_syncs(&path)?;
         let file = self.file(&path)?;
         std::fs::read_to_string(&file).with_context(|| format!("cannot read {path}"))
     }
@@ -155,10 +172,11 @@ impl Bank {
     /// Write the concept at `path`, then list it in its folder `index.md` and log the change. `content` is the
     /// whole file: YAML frontmatter with a `type`, then the body.
     pub fn write(&self, path: &str, content: &str, today: &str) -> Result<Written> {
-        let path = BankPath::concept(path)?;
+        let path = BankPath::new_concept(path)?;
         self.check_syncs(&path)?;
         let document = parse_concept(&path, content)?;
         let file = self.file(&path)?;
+        self.check_upkeep(&[&path])?;
         let written = if file.exists() { Written::Updated } else { Written::Created };
         write_file(&file, content)?;
         let (title, description) = title_and_description(&path, &document);
@@ -175,19 +193,18 @@ impl Bank {
     /// concepts are not rewritten: the result names them, so the agent can fix each one.
     pub fn rename(&self, from: &str, to: &str, today: &str) -> Result<Vec<String>> {
         let from = BankPath::concept(from)?;
-        let to = BankPath::concept(to)?;
+        let to = BankPath::new_concept(to)?;
+        self.check_syncs(&from)?;
         self.check_syncs(&to)?;
         let source = self.file(&from)?;
         let target = self.file(&to)?;
         if !source.is_file() {
             bail!("{from} does not exist");
         }
-        if target.exists() {
-            bail!("{to} already exists");
-        }
         let text = std::fs::read_to_string(&source).with_context(|| format!("cannot read {from}"))?;
         let document = parse_concept(&from, &text)?;
-        write_file(&target, &text)?;
+        self.check_upkeep(&[&from, &to])?;
+        create_file(&target, &text).with_context(|| format!("cannot create {to}"))?;
         std::fs::remove_file(&source).with_context(|| format!("cannot remove {from}"))?;
         self.unlist_in_index(&from)?;
         let (title, description) = title_and_description(&to, &document);
@@ -200,8 +217,10 @@ impl Bank {
     /// still link to it.
     pub fn delete(&self, path: &str, today: &str) -> Result<Vec<String>> {
         let path = BankPath::concept(path)?;
+        self.check_syncs(&path)?;
         let file = self.file(&path)?;
         let text = std::fs::read_to_string(&file).with_context(|| format!("cannot read {path}"))?;
+        self.check_upkeep(&[&path])?;
         let title = Document::parse(&text)
             .ok()
             .and_then(|document| document.frontmatter.title().map(|title| title.into_owned()))
@@ -222,6 +241,29 @@ impl Bank {
             }
         }
         Ok(at)
+    }
+
+    /// Fails unless every `index.md` that a change to `paths` rewrites, and the `log.md`, is a regular file or
+    /// missing. Checked before the change, so a bad one fails the tool with nothing changed rather than halfway.
+    fn check_upkeep(&self, paths: &[&BankPath]) -> Result<()> {
+        let mut files = vec![self.file(&BankPath(LOG.to_owned()))?];
+        for path in paths {
+            let parts: Vec<&str> = path.dir().split('/').filter(|part| !part.is_empty()).collect();
+            for depth in 0..=parts.len() {
+                files.push(self.index_file(&parts[..depth].join("/"))?);
+            }
+        }
+        for file in files {
+            match std::fs::symlink_metadata(&file) {
+                Ok(metadata) if !metadata.is_file() => {
+                    bail!("{} is not a regular file; fix it, then try again", file.display())
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
+            }
+        }
+        Ok(())
     }
 
     /// Fails if the ignore file keeps `path` from syncing: a write there would reach no peer.
@@ -267,21 +309,23 @@ impl Bank {
 
     fn unlist_in_index(&self, path: &BankPath) -> Result<()> {
         let needle = format!("]({})", path.name());
-        let file = self.index_file(path.dir());
+        let file = self.index_file(path.dir())?;
         if !file.exists() {
             return Ok(());
         }
         self.edit_index(path.dir(), |lines| lines.retain(|line| !line.contains(&needle)))
     }
 
-    fn index_file(&self, dir: &str) -> PathBuf {
-        if dir.is_empty() { self.root.join(INDEX) } else { self.root.join(dir).join(INDEX) }
+    /// The `index.md` of `dir`, through no symlink.
+    fn index_file(&self, dir: &str) -> Result<PathBuf> {
+        let path = if dir.is_empty() { INDEX.to_owned() } else { format!("{dir}/{INDEX}") };
+        self.file(&BankPath(path))
     }
 
     /// Rewrite the bullet lines of the `index.md` of `dir` with `edit`; other lines stay. The root index
     /// starts with the `okf_version` frontmatter.
     fn edit_index(&self, dir: &str, edit: impl FnOnce(&mut Vec<String>)) -> Result<()> {
-        let file = self.index_file(dir);
+        let file = self.index_file(dir)?;
         let text = match std::fs::read_to_string(&file) {
             Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -301,7 +345,7 @@ impl Bank {
     }
 
     fn log(&self, today: &str, kind: &str, text: &str) -> Result<()> {
-        let file = self.root.join(LOG);
+        let file = self.file(&BankPath(LOG.to_owned()))?;
         let mut log = match std::fs::read_to_string(&file) {
             Ok(existing) => Log::parse(&existing),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -313,14 +357,15 @@ impl Bank {
         write_file(&file, &log.to_markdown())
     }
 
-    /// The concepts with a link to `path`, as a bank-absolute or a relative link.
+    /// The concepts with a link to `path`: bank-absolute or relative, literal or percent-encoded.
     fn linking_to(&self, path: &BankPath) -> Result<Vec<String>> {
+        let Some(target) = path.concept_id() else { return Ok(Vec::new()) };
         let mut found = Vec::new();
         for entry in self.list()? {
             let Ok(text) = std::fs::read_to_string(self.root.join(&entry.path)) else { continue };
             let Ok(document) = Document::parse(&text) else { continue };
-            let from = BankPath(entry.path.clone());
-            let links = document.links().into_iter().any(|link| resolve(&from, link.target_without_anchor()) == path.0);
+            let Some(from) = BankPath(entry.path.clone()).concept_id() else { continue };
+            let links = document.links().iter().any(|link| link.resolve_all(&from).contains(&target));
             if links {
                 found.push(entry.path);
             }
@@ -389,27 +434,19 @@ fn upsert(lines: &mut Vec<String>, needle: &str, line: &str) {
     }
 }
 
-/// The bank path a link in the concept at `from` points to: `/x.md` is from the root, `x.md` from the folder
-/// of `from`.
-fn resolve(from: &BankPath, target: &str) -> String {
-    if let Some(absolute) = target.strip_prefix('/') {
-        return absolute.to_owned();
-    }
-    let mut parts: Vec<&str> = from.dir().split('/').filter(|part| !part.is_empty()).collect();
-    for part in target.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            _ => parts.push(part),
-        }
-    }
-    parts.join("/")
-}
-
 /// Write through a temp file and a rename, so a peer never syncs half a file.
 fn write_file(path: &Path, text: &str) -> Result<()> {
+    staged(path, text)?.persist(path).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(())
+}
+
+/// Like [`write_file`], but fails if `path` exists, even one that a peer created a moment ago.
+fn create_file(path: &Path, text: &str) -> Result<()> {
+    staged(path, text)?.persist_noclobber(path).with_context(|| format!("{} already exists", path.display()))?;
+    Ok(())
+}
+
+fn staged(path: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
     let parent = path.parent().context("a bank file has a folder")?;
     std::fs::create_dir_all(parent).with_context(|| format!("cannot make {}", parent.display()))?;
     let mut staged = tempfile::Builder::new()
@@ -418,8 +455,7 @@ fn write_file(path: &Path, text: &str) -> Result<()> {
         .tempfile_in(parent)
         .with_context(|| format!("cannot write in {}", parent.display()))?;
     io::Write::write_all(&mut staged, text.as_bytes())?;
-    staged.persist(path).with_context(|| format!("cannot write {}", path.display()))?;
-    Ok(())
+    Ok(staged)
 }
 
 fn relative(root: &Path, path: &Path) -> Option<String> {
@@ -519,6 +555,59 @@ mod tests {
                 .contains("**Rename**: Moved A from /notes/a.md to [/guides/a.md](/guides/a.md).")
         );
         assert!(bank.rename("notes/b.md", "guides/a.md", DAY).is_err(), "the target exists");
+    }
+
+    #[test]
+    fn new_names_are_portable_so_links_need_no_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let bank = Bank::new(dir.path());
+        for bad in ["notes/a#b.md", "notes/my notes.md", "notes/a(1).md", "my group/a.md"] {
+            assert!(bank.write(bad, &concept("A", "a"), DAY).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_excluded_source_is_neither_read_nor_published() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("drafts")).unwrap();
+        std::fs::write(dir.path().join("drafts/private.md"), concept("P", "p")).unwrap();
+        std::fs::write(dir.path().join(".agentignore"), "drafts/\n").unwrap();
+        let bank = Bank::new(dir.path());
+        assert!(bank.read("drafts/private.md").is_err());
+        assert!(bank.delete("drafts/private.md", DAY).is_err());
+        assert!(bank.rename("drafts/private.md", "notes/private.md", DAY).is_err());
+        assert!(!dir.path().join("notes/private.md").exists());
+    }
+
+    #[test]
+    fn a_bad_index_or_log_fails_before_any_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let bank = Bank::new(dir.path());
+        bank.write("notes/a.md", &concept("A", "a"), DAY).unwrap();
+        std::fs::remove_file(dir.path().join("log.md")).unwrap();
+        std::fs::create_dir(dir.path().join("log.md")).unwrap();
+        assert!(bank.delete("notes/a.md", DAY).is_err());
+        assert!(dir.path().join("notes/a.md").exists(), "nothing changed");
+        assert!(bank.rename("notes/a.md", "notes/b.md", DAY).is_err());
+        assert!(!dir.path().join("notes/b.md").exists());
+
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        std::fs::remove_dir(dir.path().join("log.md")).unwrap();
+        std::fs::remove_file(dir.path().join("notes/index.md")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), dir.path().join("notes/index.md")).unwrap();
+        assert!(bank.write("notes/c.md", &concept("C", "c"), DAY).is_err());
+        assert!(dir.path().join("notes/index.md").is_symlink(), "the link is not replaced with its target's text");
+    }
+
+    #[test]
+    fn backlinks_count_percent_encoded_links() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+        std::fs::write(dir.path().join("notes/my notes.md"), concept("M", "m")).unwrap();
+        let bank = Bank::new(dir.path());
+        bank.write("notes/b.md", "---\ntype: Note\n---\n\n[M](/notes/my%20notes.md)\n", DAY).unwrap();
+        assert_eq!(bank.delete("notes/my notes.md", DAY).unwrap(), ["notes/b.md"]);
     }
 
     #[test]
