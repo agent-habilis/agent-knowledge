@@ -44,16 +44,21 @@ struct Running {
 }
 
 impl Running {
+    /// Stop the sync and wait for it. One that does not stop in time is aborted and awaited, so no task is
+    /// left holding the folder once the claim goes.
     async fn stop(self) -> Result<()> {
-        let Running { stop, task, claim, .. } = self;
+        let Running { stop, mut task, claim, .. } = self;
         let _ = stop.send(());
-        let ended = tokio::time::timeout(STOP_TIMEOUT, task).await;
+        let result = match tokio::time::timeout(STOP_TIMEOUT, &mut task).await {
+            Ok(ended) => outcome(ended),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                Err(anyhow!("the sync did not stop within {}s, so it was aborted", STOP_TIMEOUT.as_secs()))
+            }
+        };
         drop(claim);
-        match ended {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => Err(anyhow!("the sync task failed: {error}")),
-            Err(_) => Err(anyhow!("the sync did not stop within {}s", STOP_TIMEOUT.as_secs())),
-        }
+        result
     }
 }
 
@@ -166,20 +171,16 @@ impl Server {
         });
         let ready = tokio::select! {
             ready = ready_rx => ready.ok(),
-            ended = &mut task => {
-                return Err(match ended {
-                    Ok(Ok(())) => anyhow!("the sync ended before the mesh came up"),
-                    Ok(Err(error)) => error,
-                    Err(error) => anyhow!("the sync task failed: {error}"),
-                });
+            ended = &mut task => return Err(ended_early(ended)),
+            () = tokio::time::sleep(READY_TIMEOUT) => {
+                let _ = stop.send(());
+                task.abort();
+                let _ = task.await;
+                bail!("the mesh did not come up within {}s", READY_TIMEOUT.as_secs());
             }
-            () = tokio::time::sleep(READY_TIMEOUT) => None,
         };
-        let Some(ready) = ready else {
-            let _ = stop.send(());
-            task.abort();
-            bail!("the mesh did not come up within {}s", READY_TIMEOUT.as_secs());
-        };
+        // The sync drops the ready sender without sending only when it fails first: report that failure.
+        let Some(ready) = ready else { return Err(ended_early(task.await)) };
         let reply = match kind {
             Kind::Share => format!(
                 "📚 joined as {nick}\nshared {folder}\nhash:\n{mesh}\n\nA peer mounts it with the mount tool, or `agent-knowledge mount {mesh} <folder>`.",
@@ -199,17 +200,13 @@ impl Server {
 
     /// The bank of the running share or mount.
     async fn bank(&self) -> Result<Bank> {
-        match self.running.lock().await.as_ref() {
-            Some(running) => Ok(Bank::new(&running.folder)),
-            None => bail!("this session runs no bank; start one with share or mount"),
-        }
+        let mut slot = self.running.lock().await;
+        Ok(Bank::new(&live(&mut slot).await?.folder))
     }
 
     async fn status_text(&self) -> Result<String> {
-        let slot = self.running.lock().await;
-        let Some(running) = slot.as_ref() else {
-            bail!("this session runs no bank; start one with share or mount");
-        };
+        let mut slot = self.running.lock().await;
+        let running = live(&mut slot).await?;
         let mut text = format!(
             "{} {} as {}\nhash: {}\n",
             running.kind.as_str(),
@@ -407,6 +404,36 @@ pub async fn run(registry: PathBuf) -> Result<()> {
     let stopped = server.shutdown().await;
     served?;
     stopped
+}
+
+/// The running bank, while its sync runs. A sync that ended on its own (a failed watcher, a lost folder) is
+/// taken out and its error returned, so no tool writes to a folder that no longer syncs.
+async fn live(slot: &mut Option<Running>) -> Result<&Running> {
+    if slot.as_ref().is_some_and(|running| running.task.is_finished())
+        && let Some(ended) = slot.take()
+    {
+        let why = match ended.stop().await {
+            Ok(()) => "it ended".to_owned(),
+            Err(error) => format!("{error:#}"),
+        };
+        bail!("the bank stopped syncing ({why}); start it again with share or mount");
+    }
+    slot.as_ref().ok_or_else(|| anyhow!("this session runs no bank; start one with share or mount"))
+}
+
+fn outcome(ended: Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
+    match ended {
+        Ok(result) => result,
+        Err(error) => Err(anyhow!("the sync task failed: {error}")),
+    }
+}
+
+/// The error of a sync that ended before the mesh came up.
+fn ended_early(ended: Result<Result<()>, tokio::task::JoinError>) -> anyhow::Error {
+    match outcome(ended) {
+        Ok(()) => anyhow!("the sync ended before the mesh came up"),
+        Err(error) => error,
+    }
 }
 
 fn push_notice(notices: &StdMutex<VecDeque<String>>, presence: &Presence) {

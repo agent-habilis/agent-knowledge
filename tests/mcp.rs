@@ -83,7 +83,10 @@ async fn a_concept_written_through_one_server_is_read_through_the_other() {
     assert_ne!(mount_reply.is_error, Some(true), "{}", text(&mount_reply));
 
     let written = call(&alice, "write", json!({"path": "decisions/retry-policy.md", "content": CONCEPT})).await;
-    assert_eq!(text(&written), "created decisions/retry-policy.md; peers get it in a few seconds");
+    assert_ne!(written.is_error, Some(true));
+    // A join notice can ride along as a later block, so only the first one is the write's own answer.
+    let first = written.content.first().and_then(|block| block.as_text()).map(|text| text.text.as_str());
+    assert_eq!(first, Some("created decisions/retry-policy.md; peers get it in a few seconds"));
     let bad = call(&alice, "write", json!({"path": "../escape.md", "content": CONCEPT})).await;
     assert_eq!(bad.is_error, Some(true));
 
@@ -98,4 +101,20 @@ async fn a_concept_written_through_one_server_is_read_through_the_other() {
 
     alice.cancel().await.unwrap();
     bob.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_that_fails_reports_why_at_once() {
+    let home = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let client = start(home.path()).await;
+    let started = tokio::time::Instant::now();
+    let failed = call(&client, "mount", json!({"hash": "not-a-hash", "target": target.path().join("bank")})).await;
+    let body = text(&failed);
+    assert_eq!(failed.is_error, Some(true), "{body}");
+    assert!(!body.contains("did not come up"), "the real error, not the timeout: {body}");
+    assert!(started.elapsed() < Duration::from_secs(30), "{body}");
+    let status = call(&client, "status", json!({})).await;
+    assert_eq!(status.is_error, Some(true), "no bank after a failed mount");
+    client.cancel().await.unwrap();
 }
