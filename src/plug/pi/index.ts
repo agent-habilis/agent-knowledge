@@ -16,10 +16,17 @@ export default function agentKnowledge(pi: ExtensionAPI) {
 
   let instructions: Promise<string> | null = null;
   pi.on('before_agent_start', async (event) => {
+    // Only a good read is kept: after a failure, the next turn tries again.
     instructions ??= pi
       .exec(BIN, ['mcp', '--instructions'], { timeout: 10_000 })
-      .then((res) => (res.code === 0 ? res.stdout.trim() : ''))
-      .catch(() => '');
+      .then((res) => {
+        if (res.code !== 0) throw new Error('agent-knowledge mcp --instructions failed');
+        return res.stdout.trim();
+      })
+      .catch(() => {
+        instructions = null;
+        return '';
+      });
     const text = await instructions;
     if (text) event.systemPromptOptions.sections[PROMPT_SECTION] = text;
   });

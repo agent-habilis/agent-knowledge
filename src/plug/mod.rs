@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, value};
 
 /// The name of our entry in every config.
 const SERVER: &str = "agent-knowledge";
@@ -303,11 +303,17 @@ fn upsert_toml(text: &str, bin: &Bin) -> Result<String> {
         servers.set_implicit(true);
         doc.insert("mcp_servers", Item::Table(servers));
     }
-    let servers = doc.get_mut("mcp_servers").and_then(Item::as_table_mut).context("`mcp_servers` is not a table")?;
+    // `mcp_servers = { ... }` is valid too, and a new entry in it is inline like its siblings.
+    let inline = doc.get("mcp_servers").is_some_and(Item::is_inline_table);
+    let servers =
+        doc.get_mut("mcp_servers").and_then(Item::as_table_like_mut).context("`mcp_servers` is not a table")?;
+    if servers.get(SERVER).is_none() {
+        let fresh = if inline { value(InlineTable::new()) } else { Item::Table(Table::new()) };
+        servers.insert(SERVER, fresh);
+    }
     let entry = servers
-        .entry(SERVER)
-        .or_insert_with(|| Item::Table(Table::new()))
-        .as_table_like_mut()
+        .get_mut(SERVER)
+        .and_then(Item::as_table_like_mut)
         .with_context(|| format!("the {SERVER} entry is not a table"))?;
     entry.insert("command", value(bin.as_str()));
     entry.insert("args", value(Array::from_iter(["mcp"])));
@@ -395,8 +401,12 @@ fn remove_dir(dir: &Path) -> Result<bool> {
 /// Write through a temp file and a rename, so a crash never leaves half a config. A symlinked config (a
 /// dotfiles repo) is written at its target, so the link stays.
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
-    let target =
-        if path.is_symlink() { path.canonicalize().unwrap_or_else(|_| path.to_path_buf()) } else { path.to_path_buf() };
+    let target = if path.is_symlink() {
+        // A dangling link names a dotfile that is not there: writing would replace the link with a plain file.
+        path.canonicalize().with_context(|| format!("{} is a symlink to a missing file", path.display()))?
+    } else {
+        path.to_path_buf()
+    };
     let parent = target.parent().context("a config path has a folder")?;
     std::fs::create_dir_all(parent).with_context(|| format!("cannot make {}", parent.display()))?;
     let mut staged = tempfile::Builder::new()

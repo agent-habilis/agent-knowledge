@@ -155,3 +155,27 @@ fn a_binary_path_that_needs_escaping_is_refused() {
     assert!(Bin::new(Path::new("/odd'path/agent-knowledge")).is_err());
     assert!(Bin::new(Path::new("/usr/local/bin/agent-knowledge")).is_ok());
 }
+
+#[test]
+fn an_inline_mcp_servers_table_keeps_its_entries() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    let file = home.path().join(".codex/config.toml");
+    std::fs::write(&file, "mcp_servers = { other = { command = \"x\" } }\n").unwrap();
+    let integration = homes(home.path()).integration(Agent::Codex);
+    integration.install(&bin(), &tools()).unwrap();
+    let doc: toml_edit::DocumentMut = std::fs::read_to_string(&file).unwrap().parse().unwrap();
+    assert_eq!(doc["mcp_servers"]["other"]["command"].as_str(), Some("x"));
+    assert_eq!(doc["mcp_servers"]["agent-knowledge"]["command"].as_str(), Some("/opt/homebrew/bin/agent-knowledge"));
+    assert!(integration.remove().unwrap());
+}
+
+#[test]
+fn a_dangling_config_symlink_is_not_replaced() {
+    let home = tempfile::tempdir().unwrap();
+    let link = home.path().join(".claude.json");
+    std::os::unix::fs::symlink(home.path().join("dotfiles/claude.json"), &link).unwrap();
+    let integration = homes(home.path()).integration(Agent::ClaudeCode);
+    assert!(integration.install(&bin(), &tools()).is_err());
+    assert!(link.is_symlink(), "the link stays");
+}
