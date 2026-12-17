@@ -776,7 +776,7 @@ impl Network {
     /// punch fails find each other through the relay but never link, because the relay is kept
     /// for lookup alone. `Relay` as a transport needs `Relay` as a lookup.
     fn transports(&self) -> Vec<Transport> {
-        let mut transports = vec![Transport::Udp, Transport::WebRtc, Transport::Multihop, Transport::Gossip];
+        let mut transports = vec![Transport::Udp, Transport::WebRtc, Transport::Multihop];
         if self.has_relay() {
             transports.push(Transport::Relay);
         }
