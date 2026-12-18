@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use agent_knowledge::lint;
 use agent_knowledge::memory::{self, Claim, Kind, Memory};
 use agent_knowledge::plug::{self, Agent};
+use agent_knowledge::register_client_identity;
 use agent_knowledge::status::{self, Status};
 use agent_knowledge::sync::{self, Options, Presence, Ready};
 use anyhow::{Context, bail};
@@ -131,6 +132,7 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "error".into()))
         .init();
+    register_client_identity::register_client_identity();
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };

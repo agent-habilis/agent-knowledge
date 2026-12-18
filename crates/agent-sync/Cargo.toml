@@ -11,6 +11,6 @@ publish = false
 # habilis-network-chunks, no std::fs in src/. `tests/isolation.rs` enforces the dependency side.
 [dependencies]
 # Fixed 64 KiB blake3 chunks, the block model agent-share and habilis-network already share.
-habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", tag = "v0.6.1" }
+habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", rev = "a9fca8947ad4be32bdf5dc8b701395218c01539e" }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }

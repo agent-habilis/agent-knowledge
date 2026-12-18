@@ -186,6 +186,15 @@ other peer that joins or leaves:
 
 <br>
 
+## Relay identity
+
+When a peer connects to a relay of `*.agent-habilis.com`, it sends the name
+`agent-knowledge` and its version, such as `0.2.1`. It sends nothing else, and
+only to those relays. Set `DO_NOT_TRACK` to any value other than empty,
+`0`, or `false` to send nothing. A prerelease build sends nothing either.
+
+<br>
+
 ## Limits
 
 - Hidden files and folders (`.git`, `.DS_Store`) do not sync. List more
