@@ -1,12 +1,14 @@
 use habilis_network::{ClientIdentity, set_client_identity};
 
-/// `1`, `true`, or `yes`, in any case: the values that turn an opt-out on.
+/// The rule of agent-gossip for `DO_NOT_TRACK`: a value counts when it is non-empty after
+/// trimming and is not `0` or `false` (in any case), so `DO_NOT_TRACK=""` and `=false` still send.
 fn is_truthy(value: &str) -> bool {
-    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    let value = value.trim();
+    !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
 }
 
 /// The name and version that this process sends to our own relays, or `None`
-/// when `DO_NOT_TRACK` is set to a truthy value or the version is not a plain
+/// when `DO_NOT_TRACK` is set to a value that is not empty, `0`, or `false` or the version is not a plain
 /// `major.minor.patch` (a prerelease such as `0.3.0-rc.1`). Nothing is sent
 /// then, and nothing fails.
 fn client_identity(version: &str, do_not_track: Option<&str>) -> Option<ClientIdentity> {
@@ -47,13 +49,13 @@ mod tests {
 
     #[test]
     fn do_not_track_sends_nothing() {
-        for value in ["1", "true", "yes", "TRUE"] {
+        for value in ["1", "true", "TRUE", "yes", "on", "y", "2", " 1", " yes ", "anything"] {
             assert!(
                 client_identity(env!("CARGO_PKG_VERSION"), Some(value)).is_none(),
                 "DO_NOT_TRACK={value} must stop the identity"
             );
         }
-        for value in ["0", "false", ""] {
+        for value in ["0", "false", "FALSE", "False", "", "  "] {
             assert!(
                 client_identity(env!("CARGO_PKG_VERSION"), Some(value)).is_some(),
                 "DO_NOT_TRACK={value:?} must not stop the identity"
