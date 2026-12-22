@@ -512,6 +512,26 @@ mod tests {
     }
 
     #[test]
+    fn what_cannot_be_loaded_costs_only_itself() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, near) = base(&[("good.md", "", "text"), ("locked/inside.md", "", "text")]);
+        let (other, broken) = base(&[]);
+        std::fs::write(other.path().join("knowledge"), "not a folder").unwrap();
+        let locked = dir.path().canonicalize().unwrap().join("knowledge/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root lists the folder anyway.
+        let barred = std::fs::read_dir(&locked).is_err();
+        let results = find(&[broken.clone(), near], "text", 10);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let skipped: Vec<&PathBuf> = results.skipped.iter().map(|(path, _)| path).collect();
+        if barred {
+            assert_eq!(names(&results), ["good.md"]);
+            assert_eq!(skipped, [&broken.content().to_path_buf(), &locked]);
+        }
+    }
+
+    #[test]
     fn a_thousand_concepts_give_the_same_order_each_time() {
         let (dir, base) = base(&[]);
         std::fs::create_dir_all(dir.path().join("knowledge")).unwrap();
