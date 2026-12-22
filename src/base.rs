@@ -12,7 +12,7 @@ use okf_core::bundle::{NonConcept, NonConceptReason};
 use okf_core::concept_id::is_portable_segment;
 use okf_core::links::path_candidates_in;
 use okf_core::yaml::Mapping;
-use okf_core::{Actor, Concept, ConceptId, DateTime, Document, Source, Value};
+use okf_core::{Actor, Concept, ConceptId, DateTime, Document, Frontmatter, Source, Value};
 use sha2::{Digest, Sha256};
 
 use crate::config::{CONFIG_FILE, Config};
@@ -418,7 +418,10 @@ pub fn write(base: &Base, request: &WriteRequest) -> Result<Written> {
         );
     }
     let existing = match std::fs::symlink_metadata(&path) {
-        Ok(_) => Some(read_checked(&path).map_err(|reason| anyhow::anyhow!("cannot update {relative}: {reason}"))?),
+        Ok(_) => Some(
+            read_checked(&path)
+                .map_err(|reason| anyhow::anyhow!("cannot update {relative}: {reason}; fix the file by hand"))?,
+        ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).with_context(|| format!("cannot open {}", path.display())),
     };
@@ -515,11 +518,30 @@ fn check_body(body: &str) -> Result<()> {
         bail!("the body must not hold NUL bytes");
     }
     // `read` returns the frontmatter and the body as one text, so a caller can send both back.
-    let mut lines = body.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}').lines();
-    if lines.next().is_some_and(|line| line.trim_end() == "---") && lines.any(|line| line.trim_end() == "---") {
+    if opens_with_frontmatter(body) {
         bail!("the body starts with a frontmatter block: body is without frontmatter");
     }
     Ok(())
+}
+
+/// Whether `body` opens with two `---` lines around a YAML mapping. A thematic break with text below it is not.
+fn opens_with_frontmatter(body: &str) -> bool {
+    let delimiter = |line: &str| line.trim_end() == "---";
+    let mut lines = body.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}').lines();
+    if !lines.next().is_some_and(delimiter) {
+        return false;
+    }
+    let mut block = String::new();
+    for line in lines {
+        if delimiter(line) {
+            // A block that is unsafe to parse counts as frontmatter.
+            return checks::unsafe_content(&format!("---\n{block}---\n")).is_some()
+                || Frontmatter::parse(&block).is_ok_and(|frontmatter| !frontmatter.is_empty());
+        }
+        block.push_str(line);
+        block.push('\n');
+    }
+    false
 }
 
 /// Refuse a request that holds a secret. The message names the field, pattern, and line, never the value.
@@ -1091,7 +1113,8 @@ mod tests {
         let text = format!("---\ntype: Note\nx-a: {}\n---\n", "[".repeat(20_000));
         write_atomic(&base.content().join("a.md"), &text).unwrap();
         let change = WriteRequest { revision: Some(revision(&text)), ..request("a.md") };
-        assert!(refusal(&base, &change).contains("nests too deep"));
+        let message = refusal(&base, &change);
+        assert!(message.contains("nests too deep") && message.contains("by hand"), "{message}");
         let bases = std::slice::from_ref(&base);
         assert!(read(bases, Some("a.md"), None, now("2026-12-22T00:00:00Z")).is_ok());
         assert!(write(&base, &request("b.md")).is_ok(), "one bad file does not stop other writes");
@@ -1133,14 +1156,24 @@ mod tests {
             ("\n\u{feff}---\r\ntype: Injected\r\n---\r\n".to_owned(), "without frontmatter"),
             (format!("{}]", "[".repeat(300_000)), "larger than 256 KiB"),
             (format!("{}]", "[".repeat(30_000)), "too many `[`"),
-            ("[a](a.md#b)\n".repeat(2000), "anchor"),
+            (format!("---\nx: {}\n---\n", "[".repeat(20_000)), "without frontmatter"),
         ] {
             let message = refusal(&base, &WriteRequest { body, ..request("a.md") });
             assert!(message.contains(reason), "{reason}: {message}");
         }
         assert!(!base.content().join("a.md").exists());
-        let rule = WriteRequest { body: "---\nA thematic break.".to_owned(), ..request("a.md") };
-        assert!(write(&base, &rule).is_ok());
+        for (index, body) in [
+            "---\nA thematic break.",
+            "---\nText between two rules.\n\n---\nMore.",
+            "---\n\n## A heading\n\n---\n",
+            "---\n---\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rule = WriteRequest { body: body.to_owned(), ..request(&format!("rule{index}.md")) };
+            assert!(write(&base, &rule).is_ok(), "{body:?}");
+        }
     }
 
     /// The worst bodies that are accepted must not hold the lock for long, in a debug build too.
@@ -1148,8 +1181,9 @@ mod tests {
     fn the_largest_accepted_bracket_bodies_are_fast() {
         let (_dir, base) = base();
         let bodies = [
-            "[".repeat(4400),
-            "[a](".repeat(1100),
+            "[".repeat(14_100),
+            "[a](".repeat(3500),
+            "[^".repeat(5000),
             format!("{}\n", "[".repeat(100)).repeat(1900),
             "[a](a.md)\n".repeat(20_000),
             format!("# h\n{}", "[a](b0.md#h)\n".repeat(1000)),
