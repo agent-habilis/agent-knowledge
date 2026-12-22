@@ -24,13 +24,14 @@ Unknown version or key: error. `path`: relative, no `..`, not `.`, and inside th
 
 ## Tools
 - search(query, dir?, scope = up|nearest|down, limit = 10): `up` covers every ancestor base in one call (User). In-memory BM25, title/tags/description boosted, ranked per base. Each base first gets up to 3 hits, then the rest fills nearest first; the reply says how many more hits each base has. A hit has base, absolute path, title, description, snippet, flags (deprecated + superseded_by, draft, stale, trust tier). `down` only when asked for, respects .gitignore. No on-disk index, no embeddings.
-- read(path?, dir?, base?): absolute path or bundle path (nearest base that has it wins). No path: the nearest base's index. Returns text, base, flags, revision (content hash).
+- read(path?, dir?, base?): absolute path or bundle path (nearest base that has it wins). No path: the nearest base's index. Returns text, base, flags, revision (the first 16 hex characters of the SHA-256 of the content).
 - write(dir, path, type, title, description, body, by, tags?, sources?, status?, superseded_by?, base?, revision?): default target is the nearest base. Without revision: create, fails if the file exists. With: update, fails if changed. Update via Document::parse, frontmatter.set, Document::serialize (never serialize_canonical or reorder_preferred), so keys not given stay as written. generated.at and generated.by change only when body, title or description changes, so tagging or deprecating keeps a human review current. Default status draft. Refuses secret patterns, naming pattern and line. Warns if git-ignored.
 - write path rules: ends in .md, not index.md or log.md, no segment starting with `.`, portable segments only. `by` is an OKF actor, `status` one of three values, `superseded_by` a concept in the same base.
 - lint(dir?, base?, fix?): nearest base by default. OKF validation, plus: error for frontmatter without `type`; warning for a .md with no frontmatter; error for a stale index (generated text differs from the file); warnings for secret patterns and git-ignored files. `fix` rewrites only indexes that differ. CLI `lint [--all]` covers every base below for CI; exits nonzero on errors only.
 - init(dir, path?, title?, description?): creates only what is missing: config, content folder, root index.md (okf_version "0.3", title, description), AGENTS.md block. Safe to rerun. Refuses a dir inside another base's content folder. Also an MCP prompt.
 - Any path must resolve, after symlinks, inside the content folder of a base. `base` must be one of the bases discovered from `dir`.
-- write, init and lint --fix take an advisory lock on `.agent-knowledge.toml` itself. Files are written via temp file + rename.
+- write, init and lint --fix each take an advisory lock on the base folder, once (not re-entrant), with a timeout. Files are written via temp file + sync + rename.
+- write updates the indexes after it changes a concept.
 - No rename or delete tools: spec 5.4 says to keep a deprecated concept with superseded_by at the old path.
 
 ## Index and log
@@ -85,4 +86,5 @@ One owner per file in Part 1. Worker 1 = crest-moss, Worker 2 = block-union, Wor
 | `src/mcp/` | none (stub) | Worker 3, step 2 |
 | `src/main.rs` | none (stub) | Worker 3, step 2 |
 | `tests/e2e.rs` (new) | none | Worker 1, step 3 |
+| all other files | leader | |
 | `README.md`, `AGENTS.md`, `docs/agentic-installation.md`, `.github/`, `.changeset/` | none | Worker 2, step 3 |
