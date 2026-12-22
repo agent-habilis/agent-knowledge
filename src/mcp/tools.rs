@@ -240,6 +240,9 @@ pub(super) fn read(env: &Env, args: &ReadArgs) -> Result<String> {
     let dir = env.dir(args.dir.as_deref())?;
     let discovery = env.above(&dir)?;
     let wanted = args.base.as_deref().map(|base| one_of(&discovery.bases, base)).transpose()?;
+    if let Some(path) = args.path.as_deref() {
+        agreeing_base(&discovery.bases, path, wanted)?;
+    }
     let read = base::read(&discovery.bases, args.path.as_deref(), wanted.map(Base::root), now()?)
         .map_err(|error| with_skipped_error(error, &discovery.skipped))?;
     let header = format!(
@@ -256,7 +259,12 @@ pub(super) fn read(env: &Env, args: &ReadArgs) -> Result<String> {
 pub(super) fn write(env: &Env, args: WriteArgs, client: Option<String>) -> Result<String> {
     let dir = env.dir(Some(&args.dir))?;
     let discovery = env.above(&dir)?;
-    let target = changed_base(&discovery, args.base.as_deref())?;
+    let wanted = args.base.as_deref().map(|base| one_of(&discovery.bases, base)).transpose()?;
+    // An absolute path names its base as clearly as `base` does.
+    let target = match agreeing_base(&discovery.bases, &args.path, wanted)? {
+        Some(base) => base,
+        None => changed_base(&discovery, args.base.as_deref())?,
+    };
     let by =
         args.by.or(client).ok_or_else(|| anyhow!("pass by: an OKF actor such as <agent>/<version> or human:<id>"))?;
     let request = WriteRequest {
@@ -292,10 +300,7 @@ pub(super) fn lint(env: &Env, args: &LintArgs) -> Result<String> {
     let dir = env.dir(args.dir.as_deref())?;
     let discovery = env.above(&dir)?;
     let fix = args.fix.unwrap_or(false);
-    let target = match &args.base {
-        None if !fix => discovery.bases.first().context("no knowledge base")?,
-        base => changed_base(&discovery, base.as_deref())?,
-    };
+    let target = changed_base(&discovery, args.base.as_deref())?;
     let report = crate::lint::lint(target, fix, now()?)?;
     let mut reply = format!("base: {}\n", text::path(target.root()));
     for path in &report.fixed {
@@ -320,7 +325,37 @@ fn found(discovery: Discovery, dir: &Path) -> Result<Discovery> {
     Ok(discovery)
 }
 
-/// The base that a change goes to: the one `wanted` names, else the nearest, and then only if no nearer
+/// The base of `bases` whose content folder holds the absolute `path`, symlinks resolved; the deepest, when
+/// content folders nest. `None` for a bundle path, or a path in none of them. `wanted` must agree.
+fn agreeing_base<'a>(bases: &'a [Base], path: &str, wanted: Option<&Base>) -> Result<Option<&'a Base>> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Ok(None);
+    }
+    // The part that exists is resolved; the rest stays as given.
+    let resolved = path.ancestors().find_map(|ancestor| {
+        let real = ancestor.canonicalize().ok()?;
+        Some(real.join(path.strip_prefix(ancestor).ok()?))
+    });
+    let Some(resolved) = resolved else { return Ok(None) };
+    let holder = bases
+        .iter()
+        .filter(|base| resolved.starts_with(base.content()))
+        .max_by_key(|base| base.content().components().count());
+    if let (Some(holder), Some(wanted)) = (holder, wanted)
+        && holder != wanted
+    {
+        bail!(
+            "{} is not in the base {}: it is in {}",
+            text::path(path),
+            text::path(wanted.root()),
+            text::path(holder.root())
+        );
+    }
+    Ok(holder)
+}
+
+/// The base that a change goes to, or that `lint` checks: the one `wanted` names, else the nearest, and then only if no nearer
 /// config was skipped.
 fn changed_base<'a>(discovery: &'a Discovery, wanted: Option<&str>) -> Result<&'a Base> {
     if let Some(wanted) = wanted {
@@ -547,7 +582,9 @@ mod tests {
             assert!(text.contains(inner.to_str().unwrap()) && text.contains("version 9"), "{text}");
         }
         assert!(!top.join("knowledge").exists(), "nothing was written");
-        assert!(lint(&env, &fix(None, false)).unwrap().contains("skipped config in"));
+        let error = lint(&env, &fix(None, false)).unwrap_err().to_string();
+        assert!(error.contains("version 9"), "{error}");
+        assert!(lint(&env, &fix(Some(top.to_str().unwrap().into()), false)).is_ok(), "the base was named");
         let args = SearchArgs { query: "x".into(), dir: None, scope: None, limit: None };
         assert!(search(&env, &args).unwrap().contains("skipped config in"));
         assert!(write(&env, note(&inner, Some(&top)), None).is_ok(), "the base was named");
@@ -596,6 +633,51 @@ mod tests {
             assert!(!header.lines().any(|line| line.trim_start().starts_with("base: forged")), "{header}");
             assert!(header.contains("x\\nbase: forged"), "the newline is escaped: {header}");
         }
+    }
+
+    #[test]
+    fn an_absolute_path_names_its_base() {
+        let (_dir, top) = temp();
+        let inner = top.join("a/b");
+        std::fs::create_dir_all(top.join(".git")).unwrap();
+        make_base(&top);
+        make_base(&inner);
+        let env = env(&inner);
+        let mut args = note(&inner, Some(&top));
+        args.path = "n.md".into();
+        write(&env, args, None).unwrap();
+        let file = top.join("knowledge/n.md");
+        let linked = top.join("link");
+        std::os::unix::fs::symlink(top.join("knowledge"), &linked).unwrap();
+
+        let update = |path: &Path, base: Option<&Path>, body: &str| {
+            let read_args = ReadArgs { path: Some("n.md".into()), dir: None, base: Some(top.to_str().unwrap().into()) };
+            let note_read = read(&env, &read_args).unwrap();
+            let mut args = note(&inner, base);
+            args.path = path.to_str().unwrap().into();
+            args.body = body.into();
+            args.revision = note_read.lines().find_map(|line| line.strip_prefix("revision: ")).map(str::to_owned);
+            write(&env, args, None)
+        };
+        update(&file, None, "second").unwrap();
+        update(&linked.join("n.md"), None, "third").unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("third"));
+        assert!(!inner.join("knowledge/n.md").exists());
+
+        let error = update(&file, Some(&inner), "no").unwrap_err().to_string();
+        assert!(error.contains("not in the base"), "{error}");
+        let args = ReadArgs {
+            path: Some(file.to_str().unwrap().into()),
+            dir: None,
+            base: Some(inner.to_str().unwrap().into()),
+        };
+        assert!(read(&env, &args).unwrap_err().to_string().contains("not in the base"));
+        assert!(update(&top.join("outside.md"), None, "no").is_err());
+
+        // A nearer config that is skipped does not matter when the path says which base.
+        std::fs::write(inner.join(CONFIG_FILE), "version = 9\n").unwrap();
+        update(&file, None, "fourth").unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("fourth"));
     }
 
     #[test]

@@ -129,9 +129,9 @@ fn run_init(request: &init::Request) -> anyhow::Result<()> {
 }
 
 /// The bases that `lint` checks: the nearest of `dir`, or with `all` every one of `dir` and below, where no
-/// base and a skipped config are errors. With `fix`, the nearest is refused when a nearer config was
-/// skipped.
-fn lint_targets(dir: &Path, all: bool, fix: bool, home: Option<&Path>) -> anyhow::Result<Vec<Base>> {
+/// base and a skipped config are errors. Without `all`, a nearer config that was skipped is an error too: the
+/// base further up is not the one that was asked about.
+fn lint_targets(dir: &Path, all: bool, home: Option<&Path>) -> anyhow::Result<Vec<Base>> {
     let mut found = if all { discover::bases_below(dir)? } else { discover::bases_above(dir, home)? };
     warn_skipped(&found);
     if found.bases.is_empty() {
@@ -142,7 +142,7 @@ fn lint_targets(dir: &Path, all: bool, fix: bool, home: Option<&Path>) -> anyhow
     }
     if !all {
         found.bases.truncate(1);
-        if fix && let Some(nearest) = found.bases.first() {
+        if let Some(nearest) = found.bases.first() {
             found.refuse_if_shadowed(nearest)?;
         }
     }
@@ -150,7 +150,7 @@ fn lint_targets(dir: &Path, all: bool, fix: bool, home: Option<&Path>) -> anyhow
 }
 
 fn run_lint(dir: &Path, all: bool, fix: bool) -> anyhow::Result<()> {
-    let bases = lint_targets(dir, all, fix, home().as_deref())?;
+    let bases = lint_targets(dir, all, home().as_deref())?;
     let now = DateTime::now_utc().context("the system clock is before 1970")?;
     let mut errors = 0;
     for base in &bases {
@@ -206,15 +206,15 @@ mod tests {
     fn lint_all_fails_without_a_base_or_with_a_skipped_config() {
         let dir = tempfile::tempdir().unwrap();
         let top = dir.path().canonicalize().unwrap();
-        assert!(lint_targets(&top, true, false, None).is_err(), "no base");
-        assert!(lint_targets(&top, false, false, None).is_err(), "no base");
+        assert!(lint_targets(&top, true, None).is_err(), "no base");
+        assert!(lint_targets(&top, false, None).is_err(), "no base");
         make_base(&top.join("a"), "version = 1\n");
         make_base(&top.join("b"), "version = 1\n");
-        assert_eq!(lint_targets(&top, true, false, None).unwrap().len(), 2);
-        assert_eq!(lint_targets(&top.join("a"), false, false, None).unwrap().len(), 1);
+        assert_eq!(lint_targets(&top, true, None).unwrap().len(), 2);
+        assert_eq!(lint_targets(&top.join("a"), false, None).unwrap().len(), 1);
         make_base(&top.join("c"), "version = 9\n");
-        assert!(lint_targets(&top, true, false, None).is_err());
-        assert_eq!(lint_targets(&top.join("a"), false, false, None).unwrap().len(), 1);
+        assert!(lint_targets(&top, true, None).is_err());
+        assert_eq!(lint_targets(&top.join("a"), false, None).unwrap().len(), 1);
     }
 
     #[test]
@@ -230,17 +230,16 @@ mod tests {
     }
 
     #[test]
-    fn lint_fix_refuses_to_pass_over_a_nearer_skipped_config() {
+    fn lint_refuses_to_pass_over_a_nearer_skipped_config() {
         let dir = tempfile::tempdir().unwrap();
         let top = dir.path().canonicalize().unwrap();
         make_base(&top, "version = 1\n");
         make_base(&top.join("inner"), "version = 9\n");
         std::fs::create_dir_all(top.join(".git")).unwrap();
         let inner = top.join("inner");
-        let error = lint_targets(&inner, false, true, None).unwrap_err().to_string();
+        let error = lint_targets(&inner, false, None).unwrap_err().to_string();
         assert!(error.contains("inner") && error.contains("version 9"), "{error}");
-        assert!(lint_targets(&inner, false, false, None).is_ok(), "reading only reports it");
-        assert!(lint_targets(&top, false, true, None).is_ok(), "the base itself was named");
+        assert!(lint_targets(&top, false, None).is_ok(), "the base itself was named");
     }
 
     #[test]
