@@ -26,6 +26,13 @@ const LOCK_RETRY: Duration = Duration::from_millis(20);
 /// The length of a [`revision()`], in hex characters.
 const REVISION_LEN: usize = 16;
 const INDEX_FILE: &str = "index.md";
+/// The largest body that [`write()`] takes.
+const MAX_BODY_BYTES: usize = 256 * 1024;
+/// The largest `index.md` or `log.md` that is read. They grow with the base.
+const MAX_RESERVED_BYTES: usize = 8 << 20;
+/// The names of the temp files of [`write_atomic`] and [`create_atomic`].
+const TEMP_PREFIX: &str = ".agent-knowledge-";
+const TEMP_SUFFIX: &str = ".tmp";
 
 /// A base folder with its content folder, both absolute and with symlinks resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,7 +196,10 @@ impl Base {
         let started = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Lock(file)),
+                Ok(()) => {
+                    sweep(&self.content);
+                    return Ok(Lock(file));
+                }
                 Err(TryLockError::WouldBlock) if started.elapsed() < timeout => std::thread::sleep(LOCK_RETRY),
                 Err(TryLockError::WouldBlock) => {
                     bail!("timed out after {timeout:?} waiting for another writer of {root}")
@@ -230,16 +240,18 @@ impl Base {
 
 /// The text of a file that is safe to give to okf-core, or why it is not.
 pub(crate) fn read_checked(path: &Path) -> Result<String, String> {
+    let reserved = path.file_name().is_some_and(|name| name == INDEX_FILE || name == "log.md");
+    let cap = if reserved { MAX_RESERVED_BYTES } else { checks::MAX_FILE_BYTES };
     let cannot = |error: std::io::Error| format!("cannot read: {error}");
     let mut bytes = Vec::new();
     let file = File::open(path).map_err(cannot)?;
     // One byte more than the cap, so a larger file is seen as such without reading all of it.
-    file.take(checks::MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(cannot)?;
-    if bytes.len() > checks::MAX_FILE_BYTES {
-        return Err("larger than 512 KiB".to_owned());
+    file.take(cap as u64 + 1).read_to_end(&mut bytes).map_err(cannot)?;
+    if bytes.len() > cap {
+        return Err(format!("larger than {} KiB", cap / 1024));
     }
     let text = String::from_utf8(bytes).map_err(|_| "not UTF-8".to_owned())?;
-    match checks::unsafe_to_parse(&text) {
+    match checks::unsafe_content(&text) {
         Some(reason) => Err(reason.to_owned()),
         None => Ok(text),
     }
@@ -293,6 +305,28 @@ fn resolve_existing(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(resolved)
+}
+
+/// Remove the temp files that a killed write left below `folder`. Only the holder of the lock may call it:
+/// every write to the content folder holds it, so no such file is in use. A failure leaves the file.
+fn sweep(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() && !name.starts_with('.') {
+            sweep(&entry.path());
+        } else if kind.is_file() && is_temp_name(&name) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether `name` is one that [`staged`] makes: the prefix, 6 random characters, the suffix.
+fn is_temp_name(name: &str) -> bool {
+    let random = name.strip_prefix(TEMP_PREFIX).and_then(|rest| rest.strip_suffix(TEMP_SUFFIX));
+    random.is_some_and(|random| random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric()))
 }
 
 /// The base that `wanted` names in `bases`, or the first (nearest) one.
@@ -350,7 +384,9 @@ fn read_text(file: &Path) -> Result<String> {
 /// Create or update one concept, then update the indexes with [`crate::index::update`]. It takes
 /// [`Base::lock`] itself, once; the caller must not hold it.
 pub fn write(base: &Base, request: &WriteRequest) -> Result<Written> {
-    let relative = concept_path(&request.path)?;
+    let absolute = Path::new(&request.path).is_absolute();
+    let relative = if absolute { bundle_path(base, &request.path)? } else { request.path.clone() };
+    let relative = concept_path(&relative)?;
     check_fields(request)?;
     check_secrets(request)?;
     let lock = base.lock()?;
@@ -370,6 +406,7 @@ pub fn write(base: &Base, request: &WriteRequest) -> Result<Written> {
     };
     let text = match (&request.revision, &existing) {
         (None, Some(_)) => bail!("{relative} exists: read it, then pass its revision to update it"),
+        (Some(_), None) if absolute => bail!("{} does not exist", path.display()),
         (Some(_), None) => bail!("{relative} does not exist: omit the revision to create it"),
         (Some(wanted), Some(old)) if *wanted != revision(old) => {
             bail!("{relative} changed since that revision: read it again")
@@ -378,6 +415,10 @@ pub fn write(base: &Base, request: &WriteRequest) -> Result<Written> {
     };
     if request.superseded_by.is_some() {
         check_replacement(base, &path, request)?;
+    }
+
+    if let Some(reason) = checks::unsafe_to_parse(&text) {
+        bail!("refused: the note would not load again: {reason}");
     }
 
     match &existing {
@@ -402,9 +443,20 @@ pub fn write(base: &Base, request: &WriteRequest) -> Result<Written> {
     Ok(Written { revision: revision(&text), created: existing.is_none(), path, warnings })
 }
 
-/// The bundle path of a concept that `write` may make, without a leading `/`.
-fn concept_path(path: &str) -> Result<&str> {
-    let relative = path.strip_prefix('/').unwrap_or(path);
+/// The bundle path of an absolute `path`, which must be inside the content folder. An absolute path is what
+/// `search` and `read` return, so it is never read as a bundle path: that would make a new note from a typo.
+fn bundle_path(base: &Base, path: &str) -> Result<String> {
+    let given = Path::new(path);
+    // Keep the given spelling below the content folder, so `write` still sees a symlink there.
+    let file = if given.starts_with(&base.content) { given.to_path_buf() } else { base.inside(given)? };
+    let relative = file.strip_prefix(&base.content).ok().and_then(Path::to_str);
+    let relative = relative.with_context(|| format!("{path} is not inside {}", base.content.display()))?;
+    Ok(relative.to_owned())
+}
+
+/// A bundle path of a concept that `write` may make.
+fn concept_path(relative: &str) -> Result<&str> {
+    let path = relative;
     let segments: Vec<_> = relative.split('/').collect();
     if !segments.iter().all(|segment| is_portable_segment(segment) && !segment.starts_with('.')) {
         bail!("bad path {path}: each part needs ASCII letters, digits, `_`, `-`, or `.`, and no leading `.`");
@@ -425,6 +477,7 @@ fn check_fields(request: &WriteRequest) -> Result<()> {
             bail!("{name} must not be empty");
         }
     }
+    check_body(&request.body)?;
     if !Actor::parse(request.by.as_str()).is_conventional() {
         bail!("by must be an actor, `<producer>/<version>` or `<scheme>:<id>`, not {:?}", request.by);
     }
@@ -432,6 +485,21 @@ fn check_fields(request: &WriteRequest) -> Result<()> {
         && !["draft", "stable", "deprecated"].contains(&status.as_str())
     {
         bail!("status must be draft, stable, or deprecated, not {status:?}");
+    }
+    Ok(())
+}
+
+fn check_body(body: &str) -> Result<()> {
+    if body.len() > MAX_BODY_BYTES {
+        bail!("the body is larger than 256 KiB: split the note");
+    }
+    if body.contains('\0') {
+        bail!("the body must not hold NUL bytes");
+    }
+    // `read` returns the frontmatter and the body as one text, so a caller can send both back.
+    let mut lines = body.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}').lines();
+    if lines.next().is_some_and(|line| line.trim_end() == "---") && lines.any(|line| line.trim_end() == "---") {
+        bail!("the body starts with a frontmatter block: body is without frontmatter");
     }
     Ok(())
 }
@@ -611,8 +679,8 @@ fn staged(path: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
     let parent = path.parent().context("a file path has a folder")?;
     std::fs::create_dir_all(parent).with_context(|| format!("cannot make {}", parent.display()))?;
     let mut staged = tempfile::Builder::new()
-        .prefix(".agent-knowledge-")
-        .suffix(".tmp")
+        .prefix(TEMP_PREFIX)
+        .suffix(TEMP_SUFFIX)
         .permissions(default_permissions())
         .tempfile_in(parent)
         .with_context(|| format!("cannot write in {}", parent.display()))?;
@@ -730,7 +798,7 @@ mod tests {
     #[test]
     fn creates_a_draft_and_its_indexes() {
         let (_dir, base) = base();
-        let written = write(&base, &request("/a/b.md")).unwrap();
+        let written = write(&base, &request("a/b.md")).unwrap();
         assert!(written.created && written.warnings.is_empty());
         assert_eq!(written.path, base.content().join("a/b.md"));
         assert_eq!(
@@ -782,6 +850,7 @@ mod tests {
             let document = Document::parse(&written).unwrap();
             let generated = document.frontmatter.generated().unwrap();
             assert_eq!(generated.by.unwrap().as_str(), "agent/1", "{field}");
+            assert_eq!(generated.at.unwrap().raw, "2026-12-22T10:00:00Z", "{field}");
             assert!(written.contains("x-run"), "{field}: unknown keys stay");
             assert!(written.contains("x-owner: { team: a }"), "{field}");
         }
@@ -1008,5 +1077,85 @@ mod tests {
         let bases = std::slice::from_ref(&base);
         assert!(read(bases, Some("a.md"), None, now("2026-12-22T00:00:00Z")).is_ok());
         assert!(write(&base, &request("b.md")).is_ok(), "one bad file does not stop other writes");
+    }
+
+    #[test]
+    fn an_absolute_path_is_the_file_it_names_or_nothing() {
+        let (dir, base) = base();
+        let old = write(&base, &request("ok.md")).unwrap();
+        let absolute = old.path.display().to_string();
+        let updated = write(&base, &WriteRequest { body: "New.".to_owned(), ..update(&absolute, &old) }).unwrap();
+        assert_eq!((updated.path, updated.created), (old.path.clone(), false));
+        // The same file through a path that is not canonical.
+        let given = dir.path().join("knowledge/ok.md").display().to_string();
+        assert!(refusal(&base, &request(&given)).contains("exists"));
+
+        let outside = tempfile::tempdir().unwrap();
+        let away = outside.path().join("x.md").display().to_string();
+        for path in [away.as_str(), "/x.md", "/a/b.md", &base.root().join("x.md").display().to_string()] {
+            for request in [request(path), update(path, &old)] {
+                let message = refusal(&base, &request);
+                assert!(!message.contains("omit"), "{message}");
+            }
+        }
+        let missing = base.content().join("none.md").display().to_string();
+        let message = refusal(&base, &update(&missing, &old));
+        assert!(message.contains("does not exist") && !message.contains("omit"), "{message}");
+        assert_eq!(base.load().unwrap().concepts.len(), 1, "nothing else was made");
+        assert!(!base.content().join("x.md").exists() && !base.content().join("private").exists());
+    }
+
+    #[test]
+    fn refuses_bodies_that_would_not_load_or_are_not_bodies() {
+        let (_dir, base) = base();
+        for (body, reason) in [
+            ("x".repeat(MAX_BODY_BYTES + 1), "larger than 256 KiB"),
+            ("a\0b".to_owned(), "NUL"),
+            ("---\ntype: Injected\n---\nbody".to_owned(), "without frontmatter"),
+            ("\n\u{feff}---\r\ntype: Injected\r\n---\r\n".to_owned(), "without frontmatter"),
+            (format!("{}]", "[".repeat(300_000)), "larger than 256 KiB"),
+            (format!("{}]", "[".repeat(30_000)), "too many `[`"),
+            ("[a](a.md#b)\n".repeat(2000), "anchor"),
+        ] {
+            let message = refusal(&base, &WriteRequest { body, ..request("a.md") });
+            assert!(message.contains(reason), "{reason}: {message}");
+        }
+        assert!(!base.content().join("a.md").exists());
+        let rule = WriteRequest { body: "---\nA thematic break.".to_owned(), ..request("a.md") };
+        assert!(write(&base, &rule).is_ok());
+    }
+
+    /// The worst bodies that are accepted must not hold the lock for long, in a debug build too.
+    #[test]
+    fn the_largest_accepted_bracket_bodies_are_fast() {
+        let (_dir, base) = base();
+        let bodies = [
+            "[".repeat(4400),
+            "[a](".repeat(1100),
+            format!("{}\n", "[".repeat(100)).repeat(1900),
+            "[a](a.md)\n".repeat(20_000),
+            format!("# h\n{}", "[a](b0.md#h)\n".repeat(1000)),
+        ];
+        let started = Instant::now();
+        for (index, body) in bodies.into_iter().enumerate() {
+            write(&base, &WriteRequest { body, ..request(&format!("b{index}.md")) }).unwrap();
+        }
+        crate::lint::lint(&base, false, now("2026-12-22T00:00:00Z")).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+        println!("bracket bodies: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn the_lock_sweeps_the_temp_files_of_killed_writes() {
+        let (_dir, base) = base();
+        write(&base, &request("sub/a.md")).unwrap();
+        let left = staged(&base.content().join("sub/a.md"), "half").unwrap().keep().unwrap().1;
+        let others = ["sub/.agent-knowledge-notes.tmp", "sub/.other.tmp", "sub/agent-knowledge-abc123.tmp"];
+        for other in others {
+            std::fs::write(base.content().join(other), "mine").unwrap();
+        }
+        drop(base.lock().unwrap());
+        assert!(!left.exists(), "{}", left.display());
+        assert!(others.iter().all(|other| base.content().join(other).exists()));
     }
 }

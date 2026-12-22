@@ -1,5 +1,5 @@
 //! The `index.md` files of a bundle: whole file, sorted, no folder descriptions. The root frontmatter is
-//! kept as raw text (OKF 8.1). The concepts come from [`Base::bundle`].
+//! kept as raw text (OKF 8.1). The concepts come from [`Base::load`].
 //!
 //! The root `index.md`: `init` creates it with its frontmatter only, through [`crate::base::create_atomic`],
 //! then calls [`update()`], which fills the body and keeps the frontmatter. With no root index, [`update()`]
