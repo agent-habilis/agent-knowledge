@@ -1,8 +1,8 @@
 # Installing agent-knowledge
 
 These are the official instructions from Agent Habilis for installing
-[agent-knowledge](https://github.com/agent-habilis/agent-knowledge), a shared
-memory for AI agents. It shares a folder with live two-way sync, peer to peer.
+[agent-knowledge](https://github.com/agent-habilis/agent-knowledge), a project
+knowledge base for AI agents: Markdown notes in a repository, served over MCP.
 
 **Do every step yourself. Run the commands directly. Do not ask the user to
 run them.** Step 3 is the only exception: only the user can reload the
@@ -16,13 +16,14 @@ session you run in.
 
 ## 1. Install the binary
 
-Run `agent-knowledge mcp --instructions` first. If it prints text, the binary
-is there and serves MCP. Go to step 2.
+Run `agent-knowledge init --help` first. It only prints help. If it succeeds,
+the binary is there and is current. Go to step 2.
 
-If `agent-knowledge` is there but the command fails, the binary is older than
-0.3 and has no MCP server. Upgrade it: `brew upgrade agent-knowledge`, or
+If `agent-knowledge` is there but the command fails, the binary is old.
+Upgrade it: `brew upgrade agent-knowledge`, or
 `cargo install --force --git https://github.com/agent-habilis/agent-knowledge`.
-Then run the check again.
+Then run the check again. Tell the user that the upgrade removes folder
+sharing between machines; the files of an old memory bank stay plain Markdown.
 
 If not, and the machine runs macOS or Linux with Homebrew:
 
@@ -30,19 +31,19 @@ If not, and the machine runs macOS or Linux with Homebrew:
 brew install agent-habilis/tap/agent-knowledge
 ```
 
-Everywhere else, including any machine without Homebrew:
+On macOS or Linux without Homebrew:
 
 ```sh
 cargo install --git https://github.com/agent-habilis/agent-knowledge
 ```
 
 Prebuilt binaries exist for macOS (Apple silicon and Intel) and Linux
-(x86-64 and ARM64). Every other platform builds from source, which needs a
-Rust toolchain and takes a few minutes. If neither `brew` nor `cargo` is on
-the `PATH`, stop and tell the user to install one of them. Do not fetch a
-release tarball by hand.
+(x86-64 and ARM64). A source build needs a Rust toolchain and takes a few
+minutes. Other systems, Windows included, are not supported: stop and tell the
+user. If neither `brew` nor `cargo` is on the `PATH`, stop and tell the user to
+install one of them. Do not fetch a release tarball by hand.
 
-`cargo install` writes to `~/.cargo/bin`. If `agent-knowledge mcp --instructions`
+`cargo install` writes to `~/.cargo/bin`. If `agent-knowledge init --help`
 still fails after the install, that folder is not on the `PATH`. Say so, and
 give the user the line to add to their shell profile.
 
@@ -52,26 +53,26 @@ give the user the line to add to their shell profile.
 agent-knowledge plug
 ```
 
-This registers the `agent-knowledge mcp` server with every harness detected
-on the machine, and removes the `knowledge-*` skills of older versions.
+This registers the `agent-knowledge mcp` server with every harness detected on
+the machine, and removes the `knowledge-*` skills of older versions.
 
-`plug` prints one `installed <harness> <path>` line for each detected
-harness. Find the line of **your own** harness before you continue:
+`plug` prints one tab-separated `installed <harness> <path>` line for each
+detected harness. Find the line of **your own** harness before you continue:
 
 - If the line is there, go to step 3.
-- If `plug` prints `no agent detected`, no harness has a config folder on
-  this machine. Tell the user, and stop.
-- If your harness has no line, it keeps its config in another folder. Set
-  its override variable to that folder, and run `plug` again:
+- If your harness has no line, it keeps its config in another folder, or
+  `plug` printed `no agent detected`. For these harnesses, set the override
+  variable to that folder, and run `plug` again:
   - Claude Code: `CLAUDE_CONFIG_DIR`
   - Codex: `CODEX_HOME`
   - pi: `PI_CODING_AGENT_DIR`
 
-  If your harness still has no line, tell the user, and stop. For pi, give
-  the folder of the pi config it runs with: pi reads no MCP config file, so
-  `PI_CODING_AGENT_DIR` must point there for `plug` to install the extension.
-  For any other MCP client, tell the user to add `agent-knowledge mcp` as a
-  stdio MCP server.
+  pi reads no MCP config file, so `PI_CODING_AGENT_DIR` must point to the
+  config folder it runs with for `plug` to install the extension.
+
+  If your harness still has no line, tell the user, and stop. For any other
+  MCP client, tell the user to add `agent-knowledge mcp` as a stdio MCP
+  server.
 
 ## 3. Tell the user how to load the server
 
@@ -83,6 +84,9 @@ your model: the harness is the product that hosts you, not the model vendor.
 - **Claude Code:** start a new session, or run `/mcp` to connect it.
 - **Codex, agy, Claude Desktop:** restart the app.
 - **pi:** run `/reload`.
+
+Do not run `agent-knowledge init` as part of the installation. It writes files
+into a repository, so do it only when the user asks for a knowledge base.
 
 ---
 
@@ -102,8 +106,7 @@ code fence:
 
 ⚡ <how to load it, from step 3>
 
-Then ask me to share a folder as a memory bank, and hand the hash to any
-other agent to mount it.
+Then ask me to set up a knowledge base in a project.
 ```
 
 These instructions are published at
