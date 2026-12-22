@@ -44,10 +44,18 @@ pub struct Outcome {
 /// that the indexes would overwrite with other text.
 pub fn init(request: &Request, above: &[Base]) -> Result<Outcome> {
     let (mut outcome, lock) = create(request, above, current_user())?;
-    for index in index::update(&outcome.base, &lock)? {
+    let (indexes, skipped) = index::update_reporting(&outcome.base, &lock)?;
+    for index in indexes {
         if !outcome.changed.contains(&index) {
             outcome.changed.push(index);
         }
+    }
+    for (path, reason) in skipped {
+        outcome.notes.push(format!(
+            "the index of its folder was left as it is, because of {}: {}",
+            text::path(&path),
+            text::line(&reason)
+        ));
     }
     Ok(outcome)
 }
@@ -79,7 +87,7 @@ fn create(request: &Request, above: &[Base], user: u32) -> Result<(Outcome, Lock
         if !lost.is_empty() && check_config(&dir, user) == Ok(false) {
             let names: Vec<String> = lost.iter().map(|path| text::path(path)).collect();
             bail!(
-                "nothing was changed: init would overwrite these index files, which it did not generate: {}. \
+                "nothing was changed: init would overwrite these index files, which it did not generate or cannot check: {}. \
                  Move them, or choose another content folder with `path` (on the CLI: --path)",
                 names.join(", ")
             );
@@ -152,6 +160,17 @@ fn hand_written_indexes(content: &Path) -> Result<Vec<PathBuf>> {
         let original = content.join(stale.strip_prefix(base.content()).context("an index is in its bundle")?);
         if std::fs::symlink_metadata(&original).is_ok() {
             lost.push(original);
+        }
+    }
+    // The generator leaves the index of a folder with a file it cannot load, so that one cannot be checked,
+    // and an update after the file is repaired would overwrite it.
+    for (path, _) in base.load()?.skipped {
+        for folder in [path.parent(), Some(path.as_path())].into_iter().flatten() {
+            let Ok(relative) = folder.strip_prefix(base.content()) else { continue };
+            let original = content.join(relative).join("index.md");
+            if std::fs::symlink_metadata(&original).is_ok() {
+                lost.push(original);
+            }
         }
     }
     lost.sort();
@@ -383,6 +402,28 @@ mod tests {
             assert!(error.contains(name), "{name}: {error}");
         }
         assert_eq!(snapshot(&top), before);
+    }
+
+    #[test]
+    fn a_skipped_concept_does_not_hide_a_hand_written_index() {
+        let (_dir, top) = temp();
+        std::fs::create_dir_all(top.join("docs")).unwrap();
+        std::fs::write(top.join("docs/index.md"), "# By hand\n").unwrap();
+        std::fs::write(top.join("docs/bad.md"), "---\ntype: [\n---\n").unwrap();
+        let before = snapshot(&top);
+        let asked = Request { path: Some("docs".into()), ..request(&top) };
+        let error = format!("{:#}", init(&asked, &[]).unwrap_err());
+        assert!(error.contains("docs/index.md"), "{error}");
+        assert_eq!(snapshot(&top), before);
+    }
+
+    #[test]
+    fn init_says_which_indexes_it_left_alone() {
+        let (_dir, top) = temp();
+        std::fs::create_dir_all(top.join("knowledge")).unwrap();
+        std::fs::write(top.join("knowledge/bad.md"), "---\ntype: [\n---\n").unwrap();
+        let outcome = init(&request(&top), &[]).unwrap();
+        assert!(outcome.notes.iter().any(|note| note.contains("bad.md")), "{:?}", outcome.notes);
     }
 
     #[test]
