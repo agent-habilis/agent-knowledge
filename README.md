@@ -186,7 +186,7 @@ agent-knowledge lint --all
 ```
 
 `lint` checks the nearest base of a folder, and `--all` every base of the
-folder and below. `--fix` rewrites stale indexes. It exits non-zero on
+folder and below, except in hidden folders and in what git ignores. `--fix` rewrites stale indexes. It exits non-zero on
 errors, not on warnings. Finding no base is an error, and so is an unusable
 config with `--all`.
 
@@ -220,13 +220,12 @@ The files of an old memory bank stay plain Markdown. To keep them:
 
 1. Move the folder into your repository as `knowledge/`.
 2. Delete its `index.md` files. `init` generates them again, and it refuses to
-   start while they differ from the generated ones.
+   start while they differ from the generated ones. Folder descriptions in the
+   old indexes are not carried over. Delete any `.sync-conflict-` copies and
+   the hidden `.agent-knowledge/` folder too.
 3. Run `agent-knowledge init`. Pass `--title` and `--description` for the root
    index.
 4. Run `agent-knowledge lint`, and fix what it reports.
-
-You can also delete the hidden `.agent-knowledge/` folder of the old bank and
-any `.sync-conflict-` copies.
 
 <br>
 
