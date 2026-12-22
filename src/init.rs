@@ -9,6 +9,7 @@ use crate::base::{Base, Lock, create_atomic};
 use crate::config::{CONFIG_FILE, Config, DEFAULT_CONTENT};
 use crate::discover::{check_config, current_user};
 use crate::index;
+use crate::lint::private_tempdir;
 use crate::text;
 
 /// The input of [`init()`].
@@ -150,7 +151,7 @@ fn hand_written_indexes(content: &Path) -> Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     }
     let content = content.canonicalize().with_context(|| format!("cannot open {}", content.display()))?;
-    let copy = tempfile::tempdir().context("cannot make a temporary folder")?;
+    let copy = private_tempdir()?;
     let config = Config::new("content")?;
     std::fs::write(copy.path().join(CONFIG_FILE), config.to_toml()).context("cannot write a temporary config")?;
     let mut lost = Vec::new();

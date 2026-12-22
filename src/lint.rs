@@ -1,7 +1,9 @@
 //! OKF validation of a base, plus the rules of this project.
 
 use std::fmt;
+use std::fs::Permissions;
 use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -174,10 +176,18 @@ fn without_anchors(text: &str) -> String {
     format!("{}\n---\n", frontmatter.join("\n"))
 }
 
+/// A temporary folder that only this user can open: it holds copies of notes, and the system temporary folder
+/// is shared on Linux.
+pub(crate) fn private_tempdir() -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(Permissions::from_mode(0o700));
+    builder.tempdir().context("cannot make a temporary folder")
+}
+
 /// A copy of the content folder for the validator, without the skipped files and without the anchors of the
 /// `crowded` ones. A file that is not Markdown only needs to exist, so it is left empty.
 fn copy_for_validator(content: &Path, loaded: &Loaded, crowded: &[&Path]) -> Result<tempfile::TempDir> {
-    let copy = tempfile::tempdir().context("cannot make a temporary folder")?;
+    let copy = private_tempdir()?;
     let skipped = |path: &Path| loaded.skipped.iter().any(|(skipped, _)| skipped == path);
     let walk = ignore::WalkBuilder::new(content).standard_filters(false).hidden(true).build();
     for entry in walk.filter_map(Result::ok) {
@@ -303,6 +313,17 @@ mod tests {
         assert_eq!(report.errors(), 0, "{:?}", report.findings);
         let text = without_anchors(&format!("---\ntype: N\n---\n{}", "[[a](b.md#c)](d.md)\n".repeat(300)));
         assert!(anchor_links(&text) <= MAX_ANCHOR_LINKS);
+    }
+
+    #[test]
+    fn the_copies_of_notes_are_private_to_the_user() {
+        let (_dir, base) = base();
+        put(&base, "a.md", CONCEPT);
+        let copy = copy_for_validator(base.content(), &base.load().unwrap(), &[]).unwrap();
+        for folder in [copy.path(), private_tempdir().unwrap().path()] {
+            let mode = std::fs::metadata(folder).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", folder.display());
+        }
     }
 
     #[test]
