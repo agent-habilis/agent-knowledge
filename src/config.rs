@@ -5,6 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::text;
+
 /// The name of the config file in a base folder.
 pub const CONFIG_FILE: &str = ".agent-knowledge.toml";
 /// The content folder when the config does not name one.
@@ -57,12 +59,17 @@ impl Config {
     }
 }
 
-/// A content path is relative, has no `..`, and is not `.`. [`crate::base::Base::open`] checks that it stays
+/// A content path is relative, has no `..`, is not `.`, and has no backtick or control character. [`crate::base::Base::open`] checks that it stays
 /// inside the base after symlinks resolve.
 fn check_content_path(path: &Path) -> Result<()> {
     // The config is UTF-8 text, so it cannot name such a folder.
     if path.to_str().is_none() {
         bail!("the path {} is not UTF-8", path.display());
+    }
+    // `init` puts the path in a code span in `AGENTS.md`, which agents obey: it must not end that span.
+    let breaks_out = |c: char| c == '`' || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if path.to_str().is_some_and(|text| text.contains(breaks_out)) {
+        bail!("the path {} has a backtick or a control character: rename the folder", text::path(path));
     }
     let mut names = 0;
     for part in path.components() {
@@ -104,6 +111,17 @@ mod tests {
             "version = 1\npath = \"/tmp/x\"\n",
         ] {
             assert!(Config::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_path_that_would_break_out_of_markdown() {
+        for path in ["a`b", "a\nb", "a\rb", "a\tb", "a\u{1b}b", "a\u{2028}b", "docs/`/kb"] {
+            let error = format!("{:#}", Config::new(path).unwrap_err());
+            assert!(error.contains("backtick or a control character"), "{path:?}: {error}");
+            assert!(!error.chars().any(char::is_control), "{error:?}");
+            let text = format!("version = 1\npath = {}\n", toml::Value::String(path.into()));
+            assert!(Config::parse(&text).is_err(), "{path:?}");
         }
     }
 

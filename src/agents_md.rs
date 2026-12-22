@@ -2,7 +2,7 @@
 
 use std::io;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail};
 
@@ -26,19 +26,21 @@ pub enum Update {
     Refused(String),
 }
 
-/// Put the marked block in the `AGENTS.md` of the base folder `root`; text outside the markers stays. A
+/// Put the marked block in the `AGENTS.md` of the base folder `root`; text outside the markers stays.
+/// `content` is the `path` of the config of the base, which [`crate::config::Config`] has checked. A
 /// symlinked `AGENTS.md` is written at its target only when that is inside `root`: a repository must not
 /// make `init` write elsewhere.
-pub fn update(root: &Path) -> Result<Update> {
+pub fn update(root: &Path, content: &Path) -> Result<Update> {
+    let content = shown(content);
     let link = root.join(FILE);
     let target = if link.is_symlink() {
         let root = root.canonicalize().with_context(|| format!("cannot open {}", root.display()))?;
         match link.canonicalize() {
             Ok(target) if target.starts_with(&root) => target,
-            Ok(target) => return refused(&link, &target, "outside the folder of the base"),
+            Ok(target) => return refused(&link, &target, "outside the folder of the base", &content),
             Err(_) => {
                 let target = std::fs::read_link(&link).with_context(|| format!("cannot read {}", link.display()))?;
-                return refused(&link, &target, "a file that cannot be opened");
+                return refused(&link, &target, "a file that cannot be opened", &content);
             }
         }
     } else {
@@ -47,12 +49,12 @@ pub fn update(root: &Path) -> Result<Update> {
     let text = match std::fs::read_to_string(&target) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            create_atomic(&target, &with_block("")?)?;
+            create_atomic(&target, &with_block("", &content)?)?;
             return Ok(Update::Written);
         }
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", link.display())),
     };
-    let updated = with_block(&text).with_context(|| format!("cannot edit {}", link.display()))?;
+    let updated = with_block(&text, &content).with_context(|| format!("cannot edit {}", link.display()))?;
     if updated == text {
         return Ok(Update::Unchanged);
     }
@@ -60,12 +62,37 @@ pub fn update(root: &Path) -> Result<Update> {
     Ok(Update::Written)
 }
 
-fn refused(link: &Path, target: &Path, why: &str) -> Result<Update> {
+/// The folder names of `content` joined with `/`, so `./docs/kb/` reads `docs/kb`.
+fn shown(content: &Path) -> String {
+    let names: Vec<_> = content
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy()),
+            _ => None,
+        })
+        .collect();
+    names.join("/")
+}
+
+/// Where the notes are and how to use them: the part of the block that is not in the server instructions.
+fn guide(content: &str) -> [String; 3] {
+    [
+        format!(
+            "The notes are Markdown files in `{content}/`. Use the agent-knowledge MCP tools: `search`, `read`, \
+             `write`, `lint`. Without them, start at `{content}/index.md`."
+        ),
+        String::new(),
+        "You may edit a note directly; run `lint` with `fix` afterwards. Never edit an `index.md`: it is generated."
+            .to_owned(),
+    ]
+}
+
+fn refused(link: &Path, target: &Path, why: &str, content: &str) -> Result<Update> {
     Ok(Update::Refused(format!(
         "{} is a symlink to {}, {why}, so it was not changed. Add these lines by hand to the file that your agents read:\n{}",
         text::path(link),
         text::path(target),
-        with_block("")?
+        with_block("", content)?
     )))
 }
 
@@ -106,9 +133,16 @@ fn imports_agents(text: &str) -> bool {
 
 /// `text` with the block: in place of the old one, or appended. The line endings of `text` stay, and the
 /// block takes them.
-fn with_block(text: &str) -> Result<String> {
+fn with_block(text: &str, content: &str) -> Result<String> {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let lines: Vec<&str> = [BEGIN, HEADING, ""].into_iter().chain(TRIGGERS.trim().lines()).chain([END]).collect();
+    let guide = guide(content);
+    let lines: Vec<&str> = [BEGIN, HEADING, ""]
+        .into_iter()
+        .chain(guide.iter().map(String::as_str))
+        .chain([""])
+        .chain(TRIGGERS.trim().lines())
+        .chain([END])
+        .collect();
     let block = lines.join(eol);
     let mut updated = text.to_owned();
     if let Some(old) = find_block(text)? {
@@ -161,11 +195,11 @@ mod tests {
     #[test]
     fn creates_the_file_and_reruns_without_a_change() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(update(dir.path()).unwrap(), Update::Written);
+        assert_eq!(update(dir.path(), Path::new("knowledge")).unwrap(), Update::Written);
         let text = read(dir.path());
         assert!(text.starts_with(BEGIN) && text.ends_with(&format!("{END}\n")), "{text}");
         assert!(text.contains(TRIGGERS.trim()), "{text}");
-        assert_eq!(update(dir.path()).unwrap(), Update::Unchanged);
+        assert_eq!(update(dir.path(), Path::new("knowledge")).unwrap(), Update::Unchanged);
         assert_eq!(read(dir.path()), text);
     }
 
@@ -174,7 +208,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let before = format!("# Mine\n\n{BEGIN}\nold text\n{END}\n\nAfter, with no newline");
         std::fs::write(dir.path().join(FILE), &before).unwrap();
-        assert_eq!(update(dir.path()).unwrap(), Update::Written);
+        assert_eq!(update(dir.path(), Path::new("knowledge")).unwrap(), Update::Written);
         let text = read(dir.path());
         assert!(text.starts_with(&format!("# Mine\n\n{BEGIN}\n{HEADING}\n")), "{text}");
         assert!(text.ends_with(&format!("{END}\n\nAfter, with no newline")), "{text}");
@@ -183,20 +217,23 @@ mod tests {
 
     #[test]
     fn appends_after_a_blank_line() {
-        let text = with_block("# Mine").unwrap();
+        let text = with_block("# Mine", "knowledge").unwrap();
         assert!(text.starts_with(&format!("# Mine\n\n{BEGIN}\n")), "{text}");
-        assert!(!with_block("see `<!-- agent-knowledge:begin -->`\n").unwrap().is_empty(), "inline is no marker");
+        assert!(
+            !with_block("see `<!-- agent-knowledge:begin -->`\n", "knowledge").unwrap().is_empty(),
+            "inline is no marker"
+        );
     }
 
     #[test]
     fn keeps_crlf_line_endings_and_a_byte_order_mark() {
-        let text = with_block("\u{feff}# Mine\r\n").unwrap();
+        let text = with_block("\u{feff}# Mine\r\n", "knowledge").unwrap();
         assert!(text.starts_with("\u{feff}# Mine\r\n\r\n"), "{text:?}");
         assert_eq!(text.matches('\n').count(), text.matches("\r\n").count(), "{text:?}");
-        assert_eq!(with_block(&text).unwrap(), text);
+        assert_eq!(with_block(&text, "knowledge").unwrap(), text);
 
         let marked = format!("\u{feff}{BEGIN}\r\nold\r\n{END}\r\n");
-        assert!(with_block(&marked).unwrap().starts_with(&format!("\u{feff}{BEGIN}\r\n")));
+        assert!(with_block(&marked, "knowledge").unwrap().starts_with(&format!("\u{feff}{BEGIN}\r\n")));
     }
 
     #[test]
@@ -210,7 +247,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(FILE), &bad).unwrap();
-            let error = update(dir.path()).unwrap_err();
+            let error = update(dir.path(), Path::new("knowledge")).unwrap_err();
             assert!(format!("{error:#}").contains("markers are broken"), "{error:#}");
             assert_eq!(read(dir.path()), bad);
         }
@@ -221,7 +258,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("CLAUDE.md"), "# Mine\n").unwrap();
         std::os::unix::fs::symlink("CLAUDE.md", dir.path().join(FILE)).unwrap();
-        assert_eq!(update(dir.path()).unwrap(), Update::Written);
+        assert_eq!(update(dir.path(), Path::new("knowledge")).unwrap(), Update::Written);
         assert!(dir.path().join(FILE).is_symlink());
         assert!(std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap().contains(BEGIN));
         assert_eq!(claude_md_note(dir.path()), None);
@@ -234,7 +271,9 @@ mod tests {
         for target in [outside.path().join("rc"), outside.path().join("missing"), "missing.md".into()] {
             let dir = tempfile::tempdir().unwrap();
             std::os::unix::fs::symlink(&target, dir.path().join(FILE)).unwrap();
-            let Update::Refused(note) = update(dir.path()).unwrap() else { panic!("{target:?} was written") };
+            let Update::Refused(note) = update(dir.path(), Path::new("knowledge")).unwrap() else {
+                panic!("{target:?} was written")
+            };
             assert!(note.contains(target.file_name().unwrap().to_str().unwrap()), "{note}");
             assert!(note.contains(BEGIN) && note.contains(END), "{note}");
             assert!(dir.path().join(FILE).is_symlink());

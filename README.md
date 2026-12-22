@@ -83,8 +83,10 @@ agent-knowledge init . --title "My project" --description "Decisions and traps o
 - the content folder, `knowledge/` by default (`--path` names another);
 - its root `index.md`, with the title (by default the folder name) and the
   description;
-- a marked block in `AGENTS.md` that tells agents when to read and write. The
-  text outside the markers stays as it is.
+- a marked block in `AGENTS.md` that says where the notes are, how to use
+  them with or without the MCP tools, and when to read and write. The text
+  outside the markers stays as it is, and the block is brought up to date on
+  each run.
 
 If `CLAUDE.md` is a separate file that does not import `@AGENTS.md`, `init`
 says so and does not edit it. Commit the new files.
@@ -133,8 +135,11 @@ path = "knowledge"
 ```
 
 `path` is the content folder. It is relative to the base folder, has no `..`,
-is not `.`, and must stay inside the base after symlinks resolve. An unknown
-version or key is an error.
+is not `.`, has no backtick or control character, and must stay inside the
+base after symlinks resolve. An unknown version or key is an error.
+
+The block in `AGENTS.md` names this folder. After you change `path`, run
+`agent-knowledge init` again to update the block.
 
 <br>
 
@@ -164,7 +169,8 @@ reply names it.
 ## How agents know when to write
 
 The same short text reaches the agent in two ways: the instructions of the MCP
-server, and the block that `init` puts in `AGENTS.md`. It asks the agent to:
+server, and the block that `init` puts in `AGENTS.md`. The block also says
+where the notes are. The text asks the agent to:
 
 - search before it starts work;
 - write when it learns something new, or meets a situation that may be useful
