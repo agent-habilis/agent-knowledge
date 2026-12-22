@@ -2,43 +2,37 @@
 name = "agent-knowledge"
 version = "0.2.1"
 edition = "2024"
-description = "Share a folder over habilis-network with live two-way sync"
+description = "A project knowledge base in OKF Markdown, carried by git, served over MCP"
 license = "BUSL-1.1"
 repository = "https://github.com/agent-habilis/agent-knowledge"
 homepage = "https://github.com/agent-habilis/agent-knowledge"
 rust-version = "1.95"
 publish = false
 
-[workspace]
-members = ["crates/agent-sync"]
-
 [dependencies]
-tracing = "0.1"
-# Pinned to a release tag. Do not declare `iroh`:
-# habilis-network owns which iroh fork is in the graph.
-habilis-network = { git = "https://github.com/agent-habilis/habilis-network", tag = "v0.6.1" }
-agent-sync = { path = "crates/agent-sync" }
-habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", tag = "v0.6.1" }
 anyhow = "1"
-getrandom = "0.3"
-postcard = { version = "1", default-features = false, features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
-hex = "0.4"
-notify = "8"
-# The bank is OKF v0.2, and okf 0.3 implements OKF v0.3. The default features only check the code of an
-# Attested Computation in 4 languages, which a bank of notes does not need.
-okf-core = "=0.2.7"
-okf-validator = { version = "=0.2.7", default-features = false }
-serde_json = "1"
+ignore = "0.4"
+okf-core = "=0.3.0"
+# The default features only check the code of an Attested Computation in 4 languages, which a
+# knowledge base of notes does not need.
+okf-validator = { version = "=0.3.0", default-features = false }
+regex = "1"
+rmcp = { version = "3.12", features = ["server", "transport-io", "macros", "schemars"] }
+# The user id, to skip a config that someone else owns.
+rustix = { version = "1", features = ["process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+toml = "1"
+toml_edit = "0.25"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-# Pauses the test clock, so a test can wait out the fetch deadline and the retry backoff in no real time.
-tokio = { version = "1", features = ["test-util"] }
-# Test hooks only: `block_ip_paths` takes every direct path away, so a test can force the relay.
-habilis-network = { git = "https://github.com/agent-habilis/habilis-network", tag = "v0.6.1", features = ["iroh-test-utils"] }
+# Drives `agent-knowledge mcp` as a child process in the end-to-end tests.
+rmcp = { version = "3.12", features = ["client", "transport-child-process"] }
 
 [profile.release]
 opt-level = 3

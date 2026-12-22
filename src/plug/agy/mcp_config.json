@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agent-knowledge": {
+      "command": "{{AGENT_KNOWLEDGE_BIN}}",
+      "args": ["mcp"]
+    }
+  }
+}

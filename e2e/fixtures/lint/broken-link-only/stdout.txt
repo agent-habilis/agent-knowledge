@@ -1,2 +1,0 @@
-info notes/a.md link target does not resolve to a concept in the bundle: gone.md
-0 errors, 0 warnings, 1 info in 4 files

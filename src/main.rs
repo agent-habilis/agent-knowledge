@@ -1,14 +1,14 @@
 use std::path::{Path, PathBuf};
 
-use agent_knowledge::lint;
-use agent_knowledge::memory::{self, Claim, Kind, Memory};
-use agent_knowledge::plug::{self, Agent};
-use agent_knowledge::status::{self, Status};
-use agent_knowledge::sync::{self, Options, Presence, Ready};
+use agent_knowledge::base::Base;
+use agent_knowledge::discover::{self, Discovery};
+use agent_knowledge::plug::{self, Agent, Bin, Homes};
+use agent_knowledge::{init, lint, mcp, text};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
+use okf_core::DateTime;
 
-/// Share a folder with live two-way sync over habilis-network.
+/// A project knowledge base in OKF Markdown, carried by git.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -18,147 +18,178 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Share a folder. Prints the hash that `mount` takes, then syncs until Ctrl-C.
-    Share {
-        folder: PathBuf,
-        /// This peer's nickname in the mesh. Default: a random one.
+    /// Serve MCP over stdio for an agent harness.
+    Mcp {
+        /// Print the server instructions and exit.
         #[arg(long)]
-        nickname: Option<String>,
+        instructions: bool,
     },
-    /// Sync <target> with the folder that `share` printed <hash> for, until Ctrl-C.
-    Mount {
-        hash: String,
-        target: PathBuf,
-        /// This peer's nickname in the mesh. Default: a random one.
+    /// Make a folder a knowledge base: create what is missing.
+    Init {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// The content folder, relative to <dir>.
         #[arg(long)]
-        nickname: Option<String>,
+        path: Option<PathBuf>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
     },
-    /// Copy the knowledge-share and knowledge-mount skills into each agent's skills folder.
+    /// Check the nearest base against OKF. Fails only on errors.
+    Lint {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Check every base below <dir>.
+        #[arg(long)]
+        all: bool,
+        /// Rewrite the indexes that differ.
+        #[arg(long)]
+        fix: bool,
+    },
+    /// Register the agent-knowledge MCP server with each agent harness, and remove the skills of older
+    /// versions. Safe to run again.
     Plug {
         /// Agent to plug into. Repeat for more than one. Default: every detected agent.
         #[arg(long = "agent", value_enum)]
         agents: Vec<Agent>,
     },
-    /// Print the folder of this agent session's memory, or fail if it runs none.
-    Status,
-    /// Check a folder against OKF v0.2 and print 1 line per problem. Never changes a file. Fails if the folder
-    /// has an error.
-    Lint { folder: PathBuf },
-}
-
-/// The project emoji. Every line printed for the chat starts with it.
-const EMOJI: &str = "📚";
-
-/// The chat line for another peer joining or leaving.
-fn notice(presence: &Presence) -> String {
-    match presence {
-        Presence::Joined(nick) => format!("{EMOJI} {nick} joined"),
-        Presence::Left(nick) => format!("{EMOJI} {nick} left"),
-    }
-}
-
-/// Stdout, not stderr: the skills relay every `📚` line on stdout into the chat.
-fn print_nickname(nick: &str) {
-    println!("{EMOJI} joined as {nick}");
-}
-
-/// Print another peer's join or leave notice on stdout, for the skills to relay.
-fn print_presence(presence: Presence) {
-    println!("{}", notice(&presence));
+    /// Take the agent-knowledge MCP server out of each agent harness.
+    Unplug {
+        /// Agent to unplug from. Repeat for more than one. Default: every agent.
+        #[arg(long = "agent", value_enum)]
+        agents: Vec<Agent>,
+    },
 }
 
 fn env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
-/// Claim `folder` as this session's one memory. Fails if the session already runs one.
-fn claim(kind: Kind, folder: &Path) -> anyhow::Result<Claim> {
-    let folder = std::path::absolute(folder).with_context(|| format!("bad folder {}", folder.display()))?;
-    let entry = Memory { pid: std::process::id(), kind, folder };
-    Claim::acquire(&memory::registry_dir(env)?, &memory::session_id(env)?, entry)
-}
-
-/// Print this session's memory folder on the first line, so the skills can read it there, then
-/// the `📚` status block once the running process has written one.
-fn status() -> anyhow::Result<()> {
-    let session = memory::session_id(env)?;
-    let registry = memory::registry_dir(env)?;
-    let Some(running) = memory::current(&registry, &session)? else {
-        bail!("no memory bank in this session ({session}); start one with knowledge-share or knowledge-mount");
-    };
-    println!("{}", running.folder.display());
-    if let Some(state) = Status::read(&memory::status_path(&registry, &session))? {
-        println!("\n{}", status::render(&state, running.kind.as_str(), status::now()));
-    }
-    Ok(())
-}
-
-/// Print 1 line per problem of `folder`, then a summary. Fails if the folder has an error.
-fn run_lint(folder: &Path) -> anyhow::Result<()> {
-    let report = lint::lint(folder)?;
-    for finding in &report.findings {
-        println!("{finding}");
-    }
-    println!("{}", report.summary());
-    if report.errors() > 0 {
-        bail!("the bank is not OKF v0.2 conformant: fix each error with knowledge-write");
-    }
-    Ok(())
-}
-
-fn run_plug(explicit: Vec<Agent>) -> anyhow::Result<()> {
-    let env = |key: &str| std::env::var(key).ok();
-    let agents = plug::selected(&explicit, |agent| plug::detected(agent, env));
+fn run_plug(explicit: &[Agent]) -> anyhow::Result<()> {
+    let homes = Homes::from_env(env)?;
+    let agents = plug::selected(explicit, |agent| homes.detected(agent));
     if agents.is_empty() {
-        println!("no agent detected · use --agent claude-code|codex|pi");
+        println!("no agent detected · use --agent claude-code|codex|agy|claude-desktop|pi");
     }
+    let bin = Bin::resolve()?;
+    let tools = agent_knowledge::mcp::tool_names();
     for agent in agents {
-        if !plug::detected(agent, env) {
+        if !homes.detected(agent) {
             println!("skipped\t{}\tnot detected", agent.label());
             continue;
         }
-        let root = plug::skills_dir(agent, env)?;
-        plug::install(&root)?;
-        println!("installed\t{}\t{}", agent.label(), root.display());
+        let integration = homes.integration(agent);
+        integration.install(&bin, &tools)?;
+        println!("installed\t{}\t{}", agent.label(), integration.path().display());
+        let retired = homes.remove_retired_skills(agent)?;
+        if retired > 0 {
+            println!("removed\t{}\t{retired} old skills", agent.label());
+        }
     }
     Ok(())
 }
 
-/// Parse the command line and run the chosen command; `share` and `mount` sync until Ctrl-C.
+fn run_unplug(explicit: &[Agent]) -> anyhow::Result<()> {
+    let homes = Homes::from_env(env)?;
+    let agents = plug::selected(explicit, |_| true);
+    for agent in agents {
+        let integration = homes.integration(agent);
+        let removed = integration.remove()?;
+        let retired = homes.remove_retired_skills(agent)?;
+        if removed || retired > 0 {
+            println!("removed\t{}\t{}", agent.label(), integration.path().display());
+        }
+    }
+    Ok(())
+}
+
+fn home() -> Option<PathBuf> {
+    env("HOME").filter(|home| !home.is_empty()).map(PathBuf::from)
+}
+
+fn warn_skipped(discovery: &Discovery) {
+    for (folder, reason) in &discovery.skipped {
+        eprintln!("skipped config in {}: {}", text::path(folder), text::line(reason));
+    }
+}
+
+fn run_init(request: &init::Request) -> anyhow::Result<()> {
+    let above = discover::bases_above(&request.dir, home().as_deref())?;
+    warn_skipped(&above);
+    let outcome = init::init(request, &above.bases)?;
+    println!("base\t{}", text::path(outcome.base.root()));
+    for path in &outcome.changed {
+        println!("changed\t{}", text::path(path));
+    }
+    for note in &outcome.notes {
+        println!("note\t{note}");
+    }
+    Ok(())
+}
+
+/// The bases that `lint` checks: the nearest of `dir`, or with `all` every one of `dir` and below, where no
+/// base and a skipped config are errors. Without `all`, a nearer config that was skipped is an error too: the
+/// base further up is not the one that was asked about.
+fn lint_targets(dir: &Path, all: bool, fix: bool, home: Option<&Path>) -> anyhow::Result<Vec<Base>> {
+    let mut found = if all { discover::bases_below(dir)? } else { discover::bases_above(dir, home)? };
+    warn_skipped(&found);
+    if found.bases.is_empty() {
+        bail!("no knowledge base found from {}: pass the folder of the base, or run init", dir.display());
+    }
+    if all && !found.skipped.is_empty() {
+        bail!("{} config files were skipped, so not every base can be checked", found.skipped.len());
+    }
+    if !all {
+        found.bases.truncate(1);
+        if let Some(nearest) = found.bases.first() {
+            found.refuse_if_shadowed(nearest, fix)?;
+        }
+    }
+    Ok(found.bases)
+}
+
+fn run_lint(dir: &Path, all: bool, fix: bool) -> anyhow::Result<()> {
+    let bases = lint_targets(dir, all, fix, home().as_deref())?;
+    let now = DateTime::now_utc().context("the system clock is before 1970")?;
+    let mut errors = 0;
+    for base in &bases {
+        println!("base\t{}", text::path(base.root()));
+        let report = lint::lint(base, fix, now)?;
+        for path in &report.fixed {
+            println!("fixed\t{}", text::path(path));
+        }
+        for finding in &report.findings {
+            println!("{}", text::line(&finding.to_string()));
+        }
+        println!("{}", report.summary());
+        errors += report.errors();
+    }
+    if errors > 0 {
+        bail!("{errors} {}", if errors == 1 { "error" } else { "errors" });
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Logs go to stderr: in `mcp` mode stdout carries the protocol only.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "error".into()))
         .init();
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+    let cwd = || std::env::current_dir().ok();
     match Cli::parse().command {
-        Command::Share { folder, nickname } => {
-            let claim = claim(Kind::Share, &folder)?;
-            let on_ready = |ready: &Ready| {
-                println!("{}", ready.mesh);
-                print_nickname(&ready.nick);
-            };
-            let status_file = Some(claim.status_path().to_path_buf());
-            let options = Options { root: folder, mesh: None, nickname, status_file };
-            sync::run(options, on_ready, print_presence, shutdown).await
+        Command::Mcp { instructions: true } => {
+            let found = cwd().and_then(|cwd| discover::bases_above(&cwd, home().as_deref()).ok());
+            print!("{}", mcp::instructions(&found.map_or_else(Vec::new, |found| found.bases)));
+            Ok(())
         }
-        Command::Mount { hash, target, nickname } => {
-            let claim = claim(Kind::Mount, &target)?;
-            std::fs::create_dir_all(&target)?;
-            let on_ready = |ready: &Ready| {
-                eprintln!("mounted at {}", target.display());
-                print_nickname(&ready.nick);
-            };
-            let status_file = Some(claim.status_path().to_path_buf());
-            let options = Options { root: target.clone(), mesh: Some(hash), nickname, status_file };
-            sync::run(options, on_ready, print_presence, shutdown).await
-        }
-        Command::Plug { agents } => run_plug(agents),
-        Command::Status => status(),
-        Command::Lint { folder } => run_lint(&folder),
+        Command::Mcp { instructions: false } => mcp::run(cwd(), home()).await,
+        Command::Init { dir, path, title, description } => run_init(&init::Request { dir, path, title, description }),
+        Command::Lint { dir, all, fix } => run_lint(&dir, all, fix),
+        Command::Plug { agents } => run_plug(&agents),
+        Command::Unplug { agents } => run_unplug(&agents),
     }
 }
 
@@ -166,9 +197,56 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    fn make_base(folder: &Path, config: &str) {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join(".agent-knowledge.toml"), config).unwrap();
+    }
+
     #[test]
-    fn notices_start_with_the_project_emoji() {
-        assert_eq!(notice(&Presence::Joined("b".to_owned())), "📚 b joined");
-        assert_eq!(notice(&Presence::Left("b".to_owned())), "📚 b left");
+    fn lint_all_fails_without_a_base_or_with_a_skipped_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        assert!(lint_targets(&top, true, false, None).is_err(), "no base");
+        assert!(lint_targets(&top, false, false, None).is_err(), "no base");
+        make_base(&top.join("a"), "version = 1\n");
+        make_base(&top.join("b"), "version = 1\n");
+        assert_eq!(lint_targets(&top, true, false, None).unwrap().len(), 2);
+        assert_eq!(lint_targets(&top.join("a"), false, false, None).unwrap().len(), 1);
+        make_base(&top.join("c"), "version = 9\n");
+        assert!(lint_targets(&top, true, false, None).is_err());
+        assert_eq!(lint_targets(&top.join("a"), false, false, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn lint_fails_on_errors_and_fix_repairs_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        make_base(&top, "version = 1\n");
+        std::fs::create_dir_all(top.join("knowledge")).unwrap();
+        std::fs::write(top.join("knowledge/a.md"), "---\ntype: Note\ntitle: A\n---\n").unwrap();
+        assert!(run_lint(&top, false, false).is_err(), "no index yet");
+        run_lint(&top, false, true).unwrap();
+        run_lint(&top, true, false).unwrap();
+    }
+
+    #[test]
+    fn lint_refuses_to_pass_over_a_nearer_skipped_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        make_base(&top, "version = 1\n");
+        make_base(&top.join("inner"), "version = 9\n");
+        std::fs::create_dir_all(top.join(".git")).unwrap();
+        let inner = top.join("inner");
+        let error = lint_targets(&inner, false, false, None).unwrap_err().to_string();
+        assert!(error.starts_with("nothing was checked: "), "{error}");
+        assert!(error.contains("inner") && error.contains("version 9"), "{error}");
+        let error = lint_targets(&inner, false, true, None).unwrap_err().to_string();
+        assert!(error.starts_with("nothing was changed: "), "{error}");
+        assert!(lint_targets(&top, false, false, None).is_ok(), "the base itself was named");
+    }
+
+    #[test]
+    fn the_command_line_parses() {
+        <Cli as clap::CommandFactory>::command().debug_assert();
     }
 }

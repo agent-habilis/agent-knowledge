@@ -1,0 +1,14 @@
+{
+  "name": "agent-knowledge",
+  "displayName": "Knowledge",
+  "description": "A project knowledge base in OKF Markdown, carried by git, through the agent-knowledge MCP tools.",
+  "suggestedPrompts": [
+    "Make this project a knowledge base",
+    "Search the project knowledge base before we start",
+    "Save what we decided in the project knowledge base"
+  ],
+  "version": "0.1.0",
+  "author": { "name": "agent-habilis", "url": "https://github.com/agent-habilis" },
+  "homepage": "https://github.com/agent-habilis/agent-knowledge",
+  "repository": "https://github.com/agent-habilis/agent-knowledge"
+}
