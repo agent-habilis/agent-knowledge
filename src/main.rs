@@ -1,9 +1,12 @@
-#![allow(unused_variables)] // PART0-STUB: remove when the bodies land.
+use std::path::{Path, PathBuf};
 
-use std::path::PathBuf;
-
+use agent_knowledge::base::Base;
+use agent_knowledge::discover::{self, Discovery};
 use agent_knowledge::plug::{self, Agent, Bin, Homes};
+use agent_knowledge::{init, lint, mcp};
+use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
+use okf_core::DateTime;
 
 /// A project knowledge base in OKF Markdown, carried by git.
 #[derive(Parser)]
@@ -101,22 +104,117 @@ fn run_unplug(explicit: &[Agent]) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn home() -> Option<PathBuf> {
+    env("HOME").filter(|home| !home.is_empty()).map(PathBuf::from)
+}
+
+fn warn_skipped(discovery: &Discovery) {
+    for (folder, reason) in &discovery.skipped {
+        eprintln!("skipped config in {}: {reason}", folder.display());
+    }
+}
+
+fn run_init(request: &init::Request) -> anyhow::Result<()> {
+    let above = discover::bases_above(&request.dir, home().as_deref())?;
+    warn_skipped(&above);
+    let outcome = init::init(request, &above.bases)?;
+    println!("base\t{}", outcome.base.root().display());
+    for path in &outcome.changed {
+        println!("changed\t{}", path.display());
+    }
+    for note in &outcome.notes {
+        println!("note\t{note}");
+    }
+    Ok(())
+}
+
+/// The bases that `lint` checks: the nearest of `dir`, or with `all` every one of `dir` and below, where no
+/// base and a skipped config are errors.
+fn lint_targets(dir: &Path, all: bool, home: Option<&Path>) -> anyhow::Result<Vec<Base>> {
+    let mut found = if all { discover::bases_below(dir)? } else { discover::bases_above(dir, home)? };
+    warn_skipped(&found);
+    if found.bases.is_empty() {
+        bail!("no knowledge base found from {}: pass the folder of the base, or run init", dir.display());
+    }
+    if all && !found.skipped.is_empty() {
+        bail!("{} config files were skipped, so not every base can be checked", found.skipped.len());
+    }
+    if !all {
+        found.bases.truncate(1);
+    }
+    Ok(found.bases)
+}
+
+fn run_lint(dir: &Path, all: bool, fix: bool) -> anyhow::Result<()> {
+    let bases = lint_targets(dir, all, home().as_deref())?;
+    let now = DateTime::now_utc().context("the system clock is before 1970")?;
+    let mut errors = 0;
+    for base in &bases {
+        println!("base\t{}", base.root().display());
+        let report = lint::lint(base, fix, now)?;
+        for path in &report.fixed {
+            println!("fixed\t{}", path.display());
+        }
+        for finding in &report.findings {
+            println!("{finding}");
+        }
+        println!("{}", report.summary());
+        errors += report.errors();
+    }
+    if errors > 0 {
+        bail!("{errors} errors");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Logs go to stderr: in `mcp` mode stdout carries the protocol only.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "error".into()))
         .init();
+    let cwd = || std::env::current_dir().ok();
     match Cli::parse().command {
         Command::Mcp { instructions: true } => {
-            // PART0-STUB: pass the bases of the cwd once discovery exists.
-            print!("{}", agent_knowledge::mcp::instructions(&[]));
+            let found = cwd().and_then(|cwd| discover::bases_above(&cwd, home().as_deref()).ok());
+            print!("{}", mcp::instructions(&found.map_or_else(Vec::new, |found| found.bases)));
             Ok(())
         }
-        Command::Mcp { instructions: false } => agent_knowledge::mcp::run().await,
-        Command::Init { dir, path, title, description } => todo!(),
-        Command::Lint { dir, all, fix } => todo!(),
+        Command::Mcp { instructions: false } => mcp::run(cwd(), home()).await,
+        Command::Init { dir, path, title, description } => run_init(&init::Request { dir, path, title, description }),
+        Command::Lint { dir, all, fix } => run_lint(&dir, all, fix),
         Command::Plug { agents } => run_plug(&agents),
         Command::Unplug { agents } => run_unplug(&agents),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_base(folder: &Path, config: &str) {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join(".agent-knowledge.toml"), config).unwrap();
+    }
+
+    #[test]
+    fn lint_all_fails_without_a_base_or_with_a_skipped_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        assert!(lint_targets(&top, true, None).is_err(), "no base");
+        assert!(lint_targets(&top, false, None).is_err(), "no base");
+        make_base(&top.join("a"), "version = 1\n");
+        make_base(&top.join("b"), "version = 1\n");
+        assert_eq!(lint_targets(&top, true, None).unwrap().len(), 2);
+        assert_eq!(lint_targets(&top.join("a"), false, None).unwrap().len(), 1);
+        make_base(&top.join("c"), "version = 9\n");
+        assert!(lint_targets(&top, true, None).is_err());
+        assert_eq!(lint_targets(&top.join("a"), false, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_command_line_parses() {
+        <Cli as clap::CommandFactory>::command().debug_assert();
     }
 }
