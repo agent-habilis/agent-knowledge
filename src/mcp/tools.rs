@@ -215,6 +215,9 @@ pub(super) fn search(env: &Env, args: &SearchArgs) -> Result<String> {
     for (base, count) in &results.more {
         write!(reply, "\n{count} more hits in {}", base.display())?;
     }
+    for (path, reason) in &results.skipped {
+        write!(reply, "\nnot searched: {}: {}", path.display(), super::intro::one_line(reason, 300))?;
+    }
     Ok(with_skipped(reply, &discovery.skipped))
 }
 
@@ -417,6 +420,19 @@ mod tests {
         for bad in [top.join("b"), top.join("missing")] {
             assert!(one_of(bases, bad.to_str().unwrap()).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn search_reports_what_it_could_not_read() {
+        let (_dir, top) = temp();
+        make_base(&top);
+        std::fs::create_dir_all(top.join("knowledge")).unwrap();
+        std::fs::write(top.join("knowledge/good.md"), "---\ntype: Note\ntitle: Alpha\n---\nalpha\n").unwrap();
+        std::fs::write(top.join("knowledge/bad.md"), "---\ntype: [\n---\n").unwrap();
+        let args = SearchArgs { query: "alpha".into(), dir: None, scope: None, limit: None };
+        let reply = search(&env(&top), &args).unwrap();
+        assert!(reply.contains("Alpha") && reply.contains("not searched: "), "{reply}");
+        assert!(reply.contains("bad.md"), "{reply}");
     }
 
     #[test]
