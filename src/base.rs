@@ -3,14 +3,16 @@
 //! Everything below `mcp` and `main` takes a [`Base`]; only those two call [`crate::discover`].
 
 use std::fs::{File, TryLockError};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use okf_core::bundle::{NonConcept, NonConceptReason};
 use okf_core::concept_id::is_portable_segment;
+use okf_core::links::path_candidates_in;
 use okf_core::yaml::Mapping;
-use okf_core::{Actor, Bundle, DateTime, Document, Source, Value};
+use okf_core::{Actor, Concept, ConceptId, DateTime, Document, Source, Value};
 use sha2::{Digest, Sha256};
 
 use crate::config::{CONFIG_FILE, Config};
@@ -30,6 +32,20 @@ const INDEX_FILE: &str = "index.md";
 pub struct Base {
     root: PathBuf,
     content: PathBuf,
+}
+
+/// What [`Base::load`] read.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    /// The concepts, sorted by path.
+    pub concepts: Vec<Concept>,
+    /// The Markdown files without a frontmatter `type`.
+    pub non_concepts: Vec<NonConcept>,
+    /// Every Markdown file of the bundle, the skipped ones included, sorted.
+    pub files: Vec<PathBuf>,
+    /// The files and folders that could not be used, each with the reason: unreadable, unsafe to parse, or
+    /// frontmatter that does not parse.
+    pub skipped: Vec<(PathBuf, String)>,
 }
 
 /// The advisory lock of a base. Dropping it releases the lock.
@@ -112,16 +128,52 @@ impl Base {
         &self.content
     }
 
-    /// The concepts of this base, loaded from the content folder; empty when that folder is missing. `search`,
-    /// `index`, and `lint` all read concepts through it. When it is empty because the folder is missing, its
-    /// `root()` means nothing: use [`Base::content`] for paths.
-    pub fn bundle(&self) -> Result<Bundle> {
-        let load = |folder: &Path| Bundle::load(folder).with_context(|| format!("cannot load {}", folder.display()));
-        if std::fs::symlink_metadata(&self.content).is_ok() {
-            return load(&self.content);
+    /// Read the concepts of this base; nothing when the content folder is missing. `search`, `index`, and
+    /// `lint` all read concepts through it, so they agree on what a concept is. One bad file never fails the
+    /// load: it goes to [`Loaded::skipped`].
+    pub fn load(&self) -> Result<Loaded> {
+        let mut loaded = Loaded::default();
+        match std::fs::symlink_metadata(&self.content) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(loaded),
+            Ok(metadata) if !metadata.is_dir() => bail!("{} is not a folder", self.content.display()),
+            _ => {}
         }
-        let empty = tempfile::tempdir().context("cannot make a temporary folder")?;
-        load(empty.path())
+        walk(&self.content, &self.content, &mut loaded);
+        loaded.files.sort();
+        for path in loaded.files.clone() {
+            self.load_file(path, &mut loaded);
+        }
+        loaded.skipped.sort();
+        Ok(loaded)
+    }
+
+    /// Sort one file into `loaded`, as okf-core's loader does, but only after [`read_checked`].
+    fn load_file(&self, path: PathBuf, loaded: &mut Loaded) {
+        let text = match read_checked(&path) {
+            Ok(text) => text,
+            Err(reason) => return loaded.skipped.push((path, reason)),
+        };
+        if path.file_name().is_some_and(|name| name == INDEX_FILE || name == "log.md") {
+            return;
+        }
+        let document = match Document::parse(&text) {
+            Ok(document) => document,
+            Err(error) => return loaded.skipped.push((path, format!("frontmatter does not parse: {error}"))),
+        };
+        let reason = if !Document::has_frontmatter_block(&text) {
+            Some(NonConceptReason::NoFrontmatter)
+        } else if !document.is_concept() {
+            Some(NonConceptReason::NoType)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return loaded.non_concepts.push(NonConcept { path, reason });
+        }
+        match ConceptId::from_path(&self.content, &path) {
+            Ok(id) => loaded.concepts.push(Concept { id, path, document }),
+            Err(error) => loaded.skipped.push((path, error.to_string())),
+        }
     }
 
     /// Take the advisory lock of this base, on the base folder itself: a config replaced by rename cannot give
@@ -176,6 +228,49 @@ impl Base {
     }
 }
 
+/// The text of a file that is safe to give to okf-core, or why it is not.
+pub(crate) fn read_checked(path: &Path) -> Result<String, String> {
+    let cannot = |error: std::io::Error| format!("cannot read: {error}");
+    let mut bytes = Vec::new();
+    let file = File::open(path).map_err(cannot)?;
+    // One byte more than the cap, so a larger file is seen as such without reading all of it.
+    file.take(checks::MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(cannot)?;
+    if bytes.len() > checks::MAX_FILE_BYTES {
+        return Err("larger than 512 KiB".to_owned());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "not UTF-8".to_owned())?;
+    match checks::unsafe_to_parse(&text) {
+        Some(reason) => Err(reason.to_owned()),
+        None => Ok(text),
+    }
+}
+
+/// Collect the Markdown files of the bundle below `folder`, by the rules of okf-core: no dot names, no
+/// symlinked folders, and a symlinked file only when it stays inside `root`.
+fn walk(folder: &Path, root: &Path, loaded: &mut Loaded) {
+    let entries = std::fs::read_dir(folder).and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>());
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(error) => return loaded.skipped.push((folder.to_path_buf(), format!("cannot read: {error}"))),
+    };
+    for entry in entries {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            walk(&path, root, loaded);
+        } else if path.extension().is_some_and(|extension| extension == "md")
+            && (kind.is_file()
+                || kind.is_symlink()
+                    && path.canonicalize().is_ok_and(|target| target.is_file() && target.starts_with(root)))
+        {
+            loaded.files.push(path);
+        }
+    }
+}
+
 /// Canonicalize the deepest existing ancestor of `path`, then add the missing names. A `..` is refused, and so
 /// is a symlink with no target: a write through it would leave the folder that the caller checks.
 fn resolve_existing(path: &Path) -> Result<PathBuf> {
@@ -222,7 +317,8 @@ pub fn read(bases: &[Base], path: Option<&str>, base: Option<&Path>, now: DateTi
         Some(path) => find(candidates, path)?,
     };
     let text = read_text(&file)?;
-    let flags = Document::parse(&text).map_or_else(|_| Flags::default(), |doc| Flags::of(&doc.frontmatter, now));
+    let document = checks::unsafe_to_parse(&text).is_none().then(|| Document::parse(&text).ok()).flatten();
+    let flags = document.map_or_else(Flags::default, |doc| Flags::of(&doc.frontmatter, now));
     Ok(Read { base: base.root.clone(), path: file, revision: revision(&text), text, flags })
 }
 
@@ -268,7 +364,7 @@ pub fn write(base: &Base, request: &WriteRequest) -> Result<Written> {
         );
     }
     let existing = match std::fs::symlink_metadata(&path) {
-        Ok(_) => Some(read_text(&path)?),
+        Ok(_) => Some(read_checked(&path).map_err(|reason| anyhow::anyhow!("cannot update {relative}: {reason}"))?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).with_context(|| format!("cannot open {}", path.display())),
     };
@@ -290,8 +386,15 @@ pub fn write(base: &Base, request: &WriteRequest) -> Result<Written> {
         Some(_) => {}
     }
     let mut warnings = Vec::new();
-    if let Err(error) = index::update(base, &lock) {
-        warnings.push(format!("the concept is written, but the indexes are not up to date: {error:#}"));
+    match index::update_reporting(base, &lock) {
+        Ok((_, skipped)) => {
+            let folder = path.parent().unwrap_or(&base.content);
+            for (file, reason) in skipped.iter().filter(|(file, _)| file.parent() == Some(folder)) {
+                warnings
+                    .push(format!("the index of this folder was not updated, because of {}: {reason}", file.display()));
+            }
+        }
+        Err(error) => warnings.push(format!("the concept is written, but the indexes are not up to date: {error:#}")),
     }
     if checks::git_ignored(&base.root, &path) {
         warnings.push(format!("git ignores {}: it will not be committed", path.display()));
@@ -363,13 +466,13 @@ fn check_secrets(request: &WriteRequest) -> Result<()> {
 /// `superseded_by` must name a concept of this base other than the file itself.
 fn check_replacement(base: &Base, path: &Path, request: &WriteRequest) -> Result<()> {
     let wanted = request.superseded_by.as_deref().unwrap_or_default();
-    let bundle = base.bundle()?;
     let folder = path.parent().and_then(|folder| folder.strip_prefix(&base.content).ok()).unwrap_or(Path::new(""));
     let folder: Vec<String> = folder.iter().map(|part| part.to_string_lossy().into_owned()).collect();
-    let target = bundle.resolve_path_in(&folder, wanted);
-    let target = target.path().and_then(|target| target.canonicalize().ok());
-    let found =
-        target.is_some_and(|target| target != path && bundle.concepts().iter().any(|concept| concept.path == target));
+    let concepts = base.load()?.concepts;
+    let found = path_candidates_in(wanted, &folder).iter().any(|candidate| {
+        let target = base.content.join(candidate);
+        target != path && concepts.iter().any(|concept| concept.path == target)
+    });
     if !found {
         bail!("superseded_by {wanted:?} is not another concept of this base");
     }
@@ -539,7 +642,7 @@ mod tests {
         let (dir, base) = base_with("version = 1\npath = \"docs/kb\"\n");
         let base = base.unwrap();
         assert_eq!(base.content(), dir.path().canonicalize().unwrap().join("docs/kb"));
-        assert!(base.bundle().unwrap().is_empty());
+        assert!(base.load().unwrap().concepts.is_empty());
     }
 
     #[test]
@@ -554,10 +657,10 @@ mod tests {
     }
 
     #[test]
-    fn the_bundle_holds_the_concepts_of_the_content_folder() {
+    fn load_reads_the_concepts_of_the_content_folder() {
         let (dir, base) = base_with("version = 1\n");
         write_atomic(&dir.path().join("knowledge/a.md"), "---\ntype: Note\n---\n").unwrap();
-        assert_eq!(base.unwrap().bundle().unwrap().len(), 1);
+        assert_eq!(base.unwrap().load().unwrap().concepts.len(), 1);
     }
 
     #[test]
@@ -843,5 +946,67 @@ mod tests {
 
         assert_eq!(race((0..8).map(|n| request(&format!("c{n}.md"))).collect()).len(), 8);
         assert!(index::stale(&base).unwrap().is_empty(), "the index lists every concept");
+    }
+
+    #[test]
+    fn one_bad_file_never_fails_the_load() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, base) = base();
+        let put = |name: &str, text: &str| write_atomic(&base.content().join(name), text).unwrap();
+        put("good.md", "---\ntype: Note\n---\n");
+        put("flow.md", &format!("---\ntype: Note\nx-a: {}\n---\n", "[".repeat(20_000)));
+        put("dash.md", &format!("---\ntype: Note\nx-a: {}1\n---\n", "- ".repeat(20_000)));
+        let indented: String = (0..2000).map(|n| format!("{}k:\n", " ".repeat(n))).collect();
+        put("indent.md", &format!("---\ntype: Note\n{indented}---\n"));
+        put("brackets.md", &format!("---\ntype: Note\n---\n{}]\n", "[".repeat(300_000)));
+        put("huge.md", &"x".repeat(checks::MAX_FILE_BYTES + 1));
+        put("broken.md", "---\ntype: [\n---\n");
+        put("sub/index.md", &format!("---\nx: {}\n---\n", "[".repeat(20_000)));
+        put("locked.md", "---\ntype: Note\n---\n");
+        put("shut/a.md", "---\ntype: Note\n---\n");
+        let mode = |name: &str, mode| {
+            std::fs::set_permissions(base.content().join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode("locked.md", 0o000);
+        mode("shut", 0o000);
+        // On a thread with the stack of a server worker.
+        let loaded = std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(2 << 20);
+            thread.spawn_scoped(scope, || base.load()).unwrap().join().unwrap()
+        });
+        mode("shut", 0o755);
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.concepts.len(), 1);
+        let skipped: Vec<_> = loaded
+            .skipped
+            .iter()
+            .map(|(path, _)| path.strip_prefix(base.content()).unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                "brackets.md",
+                "broken.md",
+                "dash.md",
+                "flow.md",
+                "huge.md",
+                "indent.md",
+                "locked.md",
+                "shut",
+                "sub/index.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unsafe_file_is_not_parsed_by_write_or_read() {
+        let (_dir, base) = base();
+        let text = format!("---\ntype: Note\nx-a: {}\n---\n", "[".repeat(20_000));
+        write_atomic(&base.content().join("a.md"), &text).unwrap();
+        let change = WriteRequest { revision: Some(revision(&text)), ..request("a.md") };
+        assert!(refusal(&base, &change).contains("nests too deep"));
+        let bases = std::slice::from_ref(&base);
+        assert!(read(bases, Some("a.md"), None, now("2026-12-22T00:00:00Z")).is_ok());
+        assert!(write(&base, &request("b.md")).is_ok(), "one bad file does not stop other writes");
     }
 }

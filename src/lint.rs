@@ -1,16 +1,19 @@
 //! OKF validation of a base, plus the rules of this project.
 
 use std::fmt;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use okf_core::DateTime;
-use okf_core::bundle::{NonConceptReason, markdown_files};
+use okf_core::bundle::NonConceptReason;
+use okf_core::{Bundle, DateTime};
 use okf_validator::Severity;
 
-use crate::base::Base;
+use crate::base::{Base, Loaded};
 use crate::{checks, index};
 
+/// The most of one file that is scanned for secrets.
+const MAX_SECRET_SCAN: u64 = 16 << 20;
 /// The start of the validator's own messages that this module replaces: it has stricter rules for both.
 const REPLACED: [&str; 2] = ["not a concept:", "index.md is out of sync"];
 
@@ -60,21 +63,24 @@ impl Report {
     }
 }
 
-/// Check one base at the instant `now`; the concepts come from [`Base::bundle`]. With `fix`, it takes
+/// Check one base at the instant `now`; the concepts come from [`Base::load`]. With `fix`, it takes
 /// [`Base::lock`] itself, once, and first rewrites the indexes that differ.
 pub fn lint(base: &Base, fix: bool, now: DateTime) -> Result<Report> {
     let fixed = if fix { index::update(base, &base.lock()?)? } else { Vec::new() };
     let content = base.content();
-    let relative = |path: &Path| path.strip_prefix(content).ok().map(|path| path.to_string_lossy().into_owned());
+    let loaded = base.load()?;
     let mut findings = Vec::new();
-    let mut report = |severity, path: Option<&Path>, message: String| {
-        findings.push(Finding { severity, path: path.and_then(relative), message });
+    // `root` is the folder that `path` is in: the content folder, or the copy that the validator read.
+    let mut report = |severity, root: &Path, path: Option<&Path>, message: String| {
+        let path = path.and_then(|path| path.strip_prefix(root).ok());
+        findings.push(Finding { severity, path: path.map(|path| path.to_string_lossy().into_owned()), message });
     };
 
-    let mut files = Vec::new();
-    if std::fs::symlink_metadata(content).is_ok() {
-        files = markdown_files(content).with_context(|| format!("cannot read {}", content.display()))?;
-        let bundle = base.bundle()?;
+    if content.is_dir() && !loaded.skipped.iter().any(|(path, _)| path == content) {
+        // okf-core loads a whole folder, and must not see a skipped file: then it reads a copy without them.
+        let copy = if loaded.skipped.is_empty() { None } else { Some(copy_without(content, &loaded)?) };
+        let folder = copy.as_ref().map_or(content, |copy| copy.path());
+        let bundle = Bundle::load(folder).with_context(|| format!("cannot load {}", content.display()))?;
         for diagnostic in okf_validator::validate_bundle_at_instant(&bundle, Some(now)).diagnostics {
             if REPLACED.iter().any(|start| diagnostic.message.starts_with(start)) {
                 continue;
@@ -82,33 +88,64 @@ pub fn lint(base: &Base, fix: bool, now: DateTime) -> Result<Report> {
             // A broken link names its concept, not its file.
             let concept = diagnostic.concept.as_ref().and_then(|id| bundle.get(id));
             let file = diagnostic.path.as_deref().or(concept.map(|concept| concept.path.as_path()));
-            report(diagnostic.severity, file, diagnostic.message);
+            report(diagnostic.severity, folder, file, diagnostic.message);
         }
-        for other in bundle.non_concepts() {
-            let (severity, message) = match other.reason {
-                NonConceptReason::NoType => (Severity::Error, "the frontmatter has no `type`"),
-                _ => (Severity::Warning, "no frontmatter: not a concept, so consumers skip it"),
-            };
-            report(severity, Some(&other.path), message.to_owned());
-        }
+    }
+    for other in &loaded.non_concepts {
+        let (severity, message) = match other.reason {
+            NonConceptReason::NoType => (Severity::Error, "the frontmatter has no `type`"),
+            _ => (Severity::Warning, "no frontmatter: not a concept, so consumers skip it"),
+        };
+        report(severity, content, Some(&other.path), message.to_owned());
+    }
+    for (path, reason) in &loaded.skipped {
+        let message = format!("not read: {reason}; the index of its folder is not updated until this is fixed");
+        report(Severity::Error, content, Some(path), message);
     }
 
     for path in index::stale(base)? {
-        report(Severity::Error, Some(&path), "the index is stale: run lint with fix".to_owned());
+        report(Severity::Error, content, Some(&path), "the index is stale: run lint with fix".to_owned());
     }
-    for path in &files {
-        let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    for path in &loaded.files {
+        let mut bytes = Vec::new();
+        // An unreadable file is already reported.
+        let Ok(file) = std::fs::File::open(path) else { continue };
+        if file.take(MAX_SECRET_SCAN).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
         for secret in checks::find_secrets(&String::from_utf8_lossy(&bytes)) {
             let message = format!("line {} looks like a secret ({})", secret.line, secret.pattern);
-            report(Severity::Warning, Some(path), message);
+            report(Severity::Warning, content, Some(path), message);
         }
     }
-    for path in checks::git_ignored_all(base.root(), &files) {
-        report(Severity::Warning, Some(&path), "git ignores this file: it will not be committed".to_owned());
+    for path in checks::git_ignored_all(base.root(), &loaded.files) {
+        let message = "git ignores this file: it will not be committed".to_owned();
+        report(Severity::Warning, content, Some(&path), message);
     }
 
     findings.sort_by(|a, b| (&a.path, b.severity, &a.message).cmp(&(&b.path, a.severity, &b.message)));
-    Ok(Report { findings, files: files.len(), fixed })
+    Ok(Report { findings, files: loaded.files.len(), fixed })
+}
+
+/// A copy of the content folder without the skipped files, for the validator. A file that is not Markdown
+/// only needs to exist, so it is left empty.
+fn copy_without(content: &Path, loaded: &Loaded) -> Result<tempfile::TempDir> {
+    let copy = tempfile::tempdir().context("cannot make a temporary folder")?;
+    let skipped = |path: &Path| loaded.skipped.iter().any(|(skipped, _)| skipped == path);
+    let walk = ignore::WalkBuilder::new(content).standard_filters(false).hidden(true).build();
+    for entry in walk.filter_map(Result::ok) {
+        let path = entry.path();
+        let Ok(relative) = path.strip_prefix(content) else { continue };
+        let target = copy.path().join(relative);
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            std::fs::create_dir_all(&target)?;
+        } else if path.extension().is_none_or(|extension| extension != "md") {
+            std::fs::write(&target, "")?;
+        } else if !skipped(path) && loaded.files.binary_search_by(|file| file.as_path().cmp(path)).is_ok() {
+            std::fs::copy(path, &target).with_context(|| format!("cannot read {}", path.display()))?;
+        }
+    }
+    Ok(copy)
 }
 
 #[cfg(test)]
@@ -173,6 +210,22 @@ mod tests {
         assert_eq!(report.errors(), 2, "{:?}", report.findings);
         let readme = report.findings.iter().filter(|finding| finding.path.as_deref() == Some("readme.md"));
         assert_eq!(readme.count(), 1, "the validator's own warning is replaced");
+    }
+
+    #[test]
+    fn survives_and_names_files_that_cannot_be_loaded() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, base) = base();
+        put(&base, "a.md", CONCEPT);
+        run(&base, true);
+        put(&base, "deep.md", &format!("---\ntype: Note\nx-a: {}\n---\n", "[".repeat(20_000)));
+        put(&base, "locked.md", CONCEPT);
+        let locked = base.content().join("locked.md");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let report = run(&base, true);
+        assert!(has(&report, Severity::Error, "deep.md", "nests too deep"), "{:?}", report.findings);
+        assert!(has(&report, Severity::Error, "locked.md", "cannot read"), "{:?}", report.findings);
+        assert_eq!((report.errors(), report.files), (2, 4), "{:?}", report.findings);
     }
 
     #[test]

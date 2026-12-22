@@ -1,4 +1,4 @@
-//! Checks that `write` and `lint` share: secret patterns and git-ignored files.
+//! Checks on the files of a base: what is safe to parse, secret patterns, and git-ignored files.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -9,6 +9,51 @@ use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 use regex::Regex;
+
+/// The largest Markdown file that is loaded.
+pub const MAX_FILE_BYTES: usize = 512 * 1024;
+/// The most `[` and `{` in one frontmatter, so no flow collection nests deeper.
+const MAX_OPENERS: usize = 500;
+/// The most indentation plus `- ` markers on one frontmatter line, so no block collection nests much deeper.
+/// The YAML parser of okf-core recurses once per level: a stack overflow, which cannot be caught, needs about
+/// 1000 levels on a 2 MiB thread.
+const MAX_NESTING: usize = 200;
+/// The most work of okf-core's link scan, which reads the rest of a line once for each `[` in it: the sum over
+/// all lines of the number of `[` times the length. This much takes well under a second.
+const MAX_SCAN: usize = 20_000_000;
+
+/// Why `text` must not be given to okf-core, or `None` when it is safe.
+pub fn unsafe_to_parse(text: &str) -> Option<&'static str> {
+    if text.len() > MAX_FILE_BYTES {
+        return Some("larger than 512 KiB");
+    }
+    if nests_too_deep(text) {
+        return Some("frontmatter nests too deep");
+    }
+    let scan = text.lines().fold(0usize, |sum, line| {
+        sum.saturating_add(line.bytes().filter(|&byte| byte == b'[').count().saturating_mul(line.len()))
+    });
+    if scan > MAX_SCAN {
+        return Some("too many `[` on long lines");
+    }
+    None
+}
+
+/// Whether the frontmatter of `text` is past [`MAX_OPENERS`] or [`MAX_NESTING`].
+fn nests_too_deep(text: &str) -> bool {
+    let delimiter = |line: &str| line.trim_end() == "---";
+    let mut lines = text.strip_prefix('\u{feff}').unwrap_or(text).lines();
+    if !lines.next().is_some_and(delimiter) {
+        return false;
+    }
+    let mut openers = 0;
+    lines.take_while(|line| !delimiter(line)).any(|line| {
+        openers += line.bytes().filter(|byte| matches!(byte, b'[' | b'{')).count();
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let markers = line.split([' ', '\t']).filter(|&word| word == "-").count();
+        openers > MAX_OPENERS || indent + markers > MAX_NESTING
+    })
+}
 
 /// One line that looks like a secret. It holds no part of the secret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +174,28 @@ mod tests {
             "the secret is in the vault, ask for the key",
         ] {
             assert!(find_secrets(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn says_what_is_unsafe_to_parse() {
+        let front = |yaml: String| format!("---\n{yaml}\n---\n");
+        for deep in [
+            front(format!("x: {}", "[".repeat(501))),
+            front(format!("x: {}", "{a: ".repeat(501))),
+            front(format!("x: {}1", "- ".repeat(201))),
+            front(format!("x:\n{}k: 1", " ".repeat(201))),
+        ] {
+            assert_eq!(unsafe_to_parse(&deep), Some("frontmatter nests too deep"));
+        }
+        assert_eq!(unsafe_to_parse(&"[".repeat(5000)), Some("too many `[` on long lines"));
+        assert_eq!(unsafe_to_parse(&"x".repeat(MAX_FILE_BYTES + 1)), Some("larger than 512 KiB"));
+        for safe in [
+            front(format!("sources:\n{}", "- { id: a, resource: b }\n".repeat(400))),
+            "A [link](a.md) and another [one](b.md) in a line.\n".repeat(4000),
+            format!("---\ntype: Note\n---\n{}", "- ".repeat(1000)),
+        ] {
+            assert_eq!(unsafe_to_parse(&safe), None);
         }
     }
 

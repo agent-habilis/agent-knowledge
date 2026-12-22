@@ -8,6 +8,9 @@
 //!
 //! A folder has an index when a concept is in it or below it. An index in a folder that lost its last concept
 //! is emptied, so it lists nothing that is gone.
+//!
+//! An index of a folder with a file that [`Base::load`] skipped is left as it is, so a concept never leaves
+//! the committed index only because it could not be read. `lint` reports each such file as an error.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -21,32 +24,41 @@ use crate::base::{Base, Lock, write_atomic};
 const INDEX_FILE: &str = "index.md";
 const DEFAULT_FRONTMATTER: &str = "---\nokf_version: \"0.3\"\n---\n";
 
+/// The files and folders that [`Base::load`] skipped, each with the reason.
+type Skipped = Vec<(PathBuf, String)>;
+
 /// The `index.md` files whose generated text differs from the file, missing ones included, sorted.
 pub fn stale(base: &Base) -> Result<Vec<PathBuf>> {
-    Ok(plan(base)?.into_keys().collect())
+    Ok(plan(base)?.0.into_keys().collect())
 }
 
 /// Rewrite, atomically, each index that [`stale`] names, and return those paths. `lock` is the
 /// [`Base::lock`] of `base`, which `write`, `init`, and `lint --fix` take themselves, once; it is not
 /// re-entrant. The root index follows the contract in the module docs.
-pub fn update(base: &Base, _lock: &Lock) -> Result<Vec<PathBuf>> {
+pub fn update(base: &Base, lock: &Lock) -> Result<Vec<PathBuf>> {
+    Ok(update_reporting(base, lock)?.0)
+}
+
+/// [`update()`], which also returns what was skipped, so a caller can say which indexes were left as they are.
+pub(crate) fn update_reporting(base: &Base, _lock: &Lock) -> Result<(Vec<PathBuf>, Skipped)> {
+    let (planned, skipped) = plan(base)?;
     let mut written = Vec::new();
-    for (path, text) in plan(base)? {
+    for (path, text) in planned {
         write_atomic(&path, &text)?;
         written.push(path);
     }
-    Ok(written)
+    Ok((written, skipped))
 }
 
 /// The indexes that differ, each with its new text.
-fn plan(base: &Base) -> Result<BTreeMap<PathBuf, String>> {
-    let bundle = base.bundle()?;
+fn plan(base: &Base) -> Result<(BTreeMap<PathBuf, String>, Skipped)> {
+    let loaded = base.load()?;
     let root = base.content();
 
     // Every folder that needs an index, with its concepts and its child folders.
     let mut folders: BTreeMap<PathBuf, (Vec<&Concept>, BTreeSet<String>)> = BTreeMap::new();
     folders.entry(root.to_path_buf()).or_default();
-    for concept in bundle.concepts() {
+    for concept in &loaded.concepts {
         let mut folder = concept.path.parent().context("a concept is in a folder")?;
         folders.entry(folder.to_path_buf()).or_default().0.push(concept);
         while folder != root {
@@ -57,14 +69,32 @@ fn plan(base: &Base) -> Result<BTreeMap<PathBuf, String>> {
         }
     }
     // Indexes that are left in folders with nothing to list.
-    for index in bundle.index_files() {
+    for index in loaded.files.iter().filter(|file| file_name(file) == INDEX_FILE) {
         if let Some(folder) = index.parent() {
             folders.entry(folder.to_path_buf()).or_default();
         }
     }
 
+    // A folder with a skipped file keeps its index as it is, so no entry is lost. Its parents still list it.
+    let mut frozen = BTreeSet::new();
+    for (path, _) in &loaded.skipped {
+        let mut folder = if path.is_dir() { path.as_path() } else { path.parent().unwrap_or(root) };
+        frozen.insert(folder.to_path_buf());
+        if folder.join(INDEX_FILE).symlink_metadata().is_err() && !path.is_dir() {
+            continue;
+        }
+        while folder != root {
+            let name = file_name(folder);
+            folder = folder.parent().context("a folder below the content folder has a parent")?;
+            folders.entry(folder.to_path_buf()).or_default().1.insert(name);
+        }
+    }
+
     let mut planned = BTreeMap::new();
     for (folder, (concepts, subfolders)) in folders {
+        if frozen.contains(&folder) {
+            continue;
+        }
         // On a file system that ignores case, writing `index.md` would replace a concept named `Index.md`.
         if concepts.iter().any(|concept| file_name(&concept.path).eq_ignore_ascii_case(INDEX_FILE)) {
             continue;
@@ -83,7 +113,7 @@ fn plan(base: &Base) -> Result<BTreeMap<PathBuf, String>> {
             planned.insert(path, text);
         }
     }
-    Ok(planned)
+    Ok((planned, loaded.skipped))
 }
 
 /// The list of an index, or an empty string when there is nothing to list.
@@ -256,6 +286,21 @@ mod tests {
         assert_eq!(run(&base).len(), 2);
         assert_eq!(text(&base, "old/index.md"), "");
         assert_eq!(text(&base, INDEX_FILE), DEFAULT_FRONTMATTER);
+    }
+
+    #[test]
+    fn a_skipped_concept_keeps_its_index_entry() {
+        let (_dir, base) = fixture();
+        put(&base, "sub/a.md", "---\ntype: Note\n---\n");
+        run(&base);
+        let (root, sub) = (text(&base, INDEX_FILE), text(&base, "sub/index.md"));
+        put(&base, "sub/a.md", "---\ntype: [\n---\n");
+        put(&base, "sub/b.md", "---\ntype: Note\n---\n");
+        put(&base, "c.md", "---\ntype: Note\n---\n");
+        run(&base);
+        assert_eq!(text(&base, "sub/index.md"), sub, "frozen");
+        assert!(text(&base, INDEX_FILE).contains("(sub/index.md)"), "the parent still lists it: {root}");
+        assert!(text(&base, INDEX_FILE).contains("(c.md)"), "other folders are updated");
     }
 
     #[test]

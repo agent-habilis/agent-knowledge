@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use anyhow::Result;
-use okf_core::{Bundle, Concept, DateTime};
+use okf_core::{Concept, DateTime};
 
 use crate::base::Base;
 use crate::flags::Flags;
@@ -51,7 +51,7 @@ pub struct Results {
 }
 
 /// Search `bases`, which are ordered nearest first. Each base gets up to [`HITS_PER_BASE`] hits, then the
-/// rest of `limit` fills nearest first. The concepts come from [`Base::bundle`]. A query without a word, and a
+/// rest of `limit` fills nearest first. The concepts come from [`Base::load`]. A query without a word, and a
 /// base without a concept, give no hits.
 pub fn search(bases: &[Base], query: &str, limit: usize, now: DateTime) -> Result<Results> {
     let mut results = Results::default();
@@ -89,36 +89,16 @@ pub fn search(bases: &[Base], query: &str, limit: usize, now: DateTime) -> Resul
 
 /// The concepts of `base`, with what cannot be read added to `skipped`.
 fn concepts(base: &Base, skipped: &mut Vec<(PathBuf, String)>) -> Vec<Concept> {
-    match base.bundle() {
-        Ok(bundle) => {
-            report(&bundle, skipped);
-            bundle.concepts().to_vec()
+    match base.load() {
+        Ok(loaded) => {
+            skipped.extend(loaded.skipped);
+            loaded.concepts
         }
-        // One file that cannot be opened fails the whole load, so load the files one at a time.
-        Err(error) => match okf_core::bundle::markdown_files(base.content()) {
-            Ok(files) => {
-                let mut concepts = Vec::new();
-                for file in files {
-                    match Bundle::load_file(&file) {
-                        Ok(bundle) => {
-                            report(&bundle, skipped);
-                            concepts.extend_from_slice(bundle.concepts());
-                        }
-                        Err(error) => skipped.push((file, error.to_string())),
-                    }
-                }
-                concepts
-            }
-            Err(_) => {
-                skipped.push((base.content().to_path_buf(), format!("{error:#}")));
-                Vec::new()
-            }
-        },
+        Err(error) => {
+            skipped.push((base.content().to_path_buf(), format!("{error:#}")));
+            Vec::new()
+        }
     }
-}
-
-fn report(bundle: &Bundle, skipped: &mut Vec<(PathBuf, String)>) {
-    skipped.extend(bundle.parse_errors().iter().map(|(path, error)| (path.clone(), error.to_string())));
 }
 
 /// The matches of one base, best first, with the weight of each query term in that base.
