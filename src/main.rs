@@ -214,6 +214,18 @@ mod tests {
     }
 
     #[test]
+    fn lint_fails_on_errors_and_fix_repairs_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        make_base(&top, "version = 1\n");
+        std::fs::create_dir_all(top.join("knowledge")).unwrap();
+        std::fs::write(top.join("knowledge/a.md"), "---\ntype: Note\ntitle: A\n---\n").unwrap();
+        assert!(run_lint(&top, false, false).is_err(), "no index yet");
+        run_lint(&top, false, true).unwrap();
+        run_lint(&top, true, false).unwrap();
+    }
+
+    #[test]
     fn the_command_line_parses() {
         <Cli as clap::CommandFactory>::command().debug_assert();
     }

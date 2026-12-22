@@ -436,6 +436,61 @@ mod tests {
     }
 
     #[test]
+    fn write_search_read_update_and_lint_work_together() {
+        let (_dir, top) = temp();
+        make_base(&top);
+        let env = env(&top);
+        let request = |body: &str, revision: Option<String>| WriteArgs {
+            dir: top.to_str().unwrap().into(),
+            path: "decisions/retry.md".into(),
+            type_: "Decision".into(),
+            title: "Retry policy".into(),
+            description: "When to retry.".into(),
+            body: body.into(),
+            by: None,
+            tags: Some(vec!["network".into()]),
+            sources: Some(vec![SourceArgs {
+                resource: "https://example.com".into(),
+                id: Some("a".into()),
+                title: None,
+                author: None,
+                last_modified: None,
+            }]),
+            status: None,
+            superseded_by: None,
+            base: None,
+            revision,
+        };
+        let written = write(&env, request("Retry twice.", None), Some("tester/1".into())).unwrap();
+        assert!(written.contains("created: "), "{written}");
+        assert!(write(&env, request("Again.", None), Some("tester/1".into())).is_err(), "the file exists");
+
+        let args = SearchArgs { query: "retry".into(), dir: None, scope: None, limit: None };
+        let found = search(&env, &args).unwrap();
+        assert!(found.contains("Retry policy") && found.contains("draft"), "{found}");
+
+        let read_args = |path: Option<&str>| ReadArgs { path: path.map(str::to_owned), dir: None, base: None };
+        let note = read(&env, &read_args(Some("decisions/retry.md"))).unwrap();
+        assert!(note.contains("by: tester/1") && note.contains("Retry twice."), "{note}");
+        let index = read(&env, &read_args(None)).unwrap();
+        assert!(index.contains("decisions/index.md"), "{index}");
+
+        let revision = note.lines().find_map(|line| line.strip_prefix("revision: ")).unwrap().to_owned();
+        assert!(write(&env, request("Stale.", Some("0".into())), Some("tester/1".into())).is_err());
+        let updated = write(&env, request("Retry three times.", Some(revision)), Some("tester/1".into())).unwrap();
+        assert!(updated.contains("updated: "), "{updated}");
+
+        let lint_args = LintArgs { dir: None, base: None, fix: None };
+        let report = lint(&env, &lint_args).unwrap();
+        assert!(report.contains("0 errors"), "{report}");
+        std::fs::remove_file(top.join("knowledge/index.md")).unwrap();
+        let report = lint(&env, &lint_args).unwrap();
+        assert!(!report.contains("0 errors"), "a stale index is an error: {report}");
+        let fixed = lint(&env, &LintArgs { fix: Some(true), ..lint_args }).unwrap();
+        assert!(fixed.contains("fixed: ") && fixed.contains("0 errors"), "{fixed}");
+    }
+
+    #[test]
     fn write_needs_an_actor() {
         let (_dir, top) = temp();
         make_base(&top);
