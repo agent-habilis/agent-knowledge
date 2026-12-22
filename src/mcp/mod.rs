@@ -179,6 +179,28 @@ mod tests {
         assert_ne!(made.is_error, Some(true), "{made:?}");
         assert!(dir.path().join(".agent-knowledge.toml").is_file());
 
+        let note = dir.path().join("knowledge/a.md");
+        let write = |extra: serde_json::Value| {
+            let mut arguments = serde_json::json!({
+                "dir": dir.path(), "path": "a.md", "type": "Note", "title": "A",
+                "description": "a", "body": "first", "by": "tester/1",
+            });
+            arguments.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            CallToolRequestParams::new("write").with_arguments(arguments.as_object().unwrap().clone())
+        };
+        client.call_tool(write(serde_json::json!({}))).await.unwrap();
+        let before = std::fs::read_to_string(&note).unwrap();
+        for extra in [
+            serde_json::json!({ "revison": "0", "body": "second" }),
+            serde_json::json!({ "statuss": "stable", "body": "second" }),
+            serde_json::json!({ "sources": [{ "resource": "x", "titel": "y" }] }),
+        ] {
+            let refused = client.call_tool(write(extra.clone())).await.unwrap();
+            assert_eq!(refused.is_error, Some(true), "{extra}");
+            assert!(format!("{refused:?}").contains("unknown field"), "{refused:?}");
+            assert_eq!(std::fs::read_to_string(&note).unwrap(), before, "{extra}");
+        }
+
         client.cancel().await.unwrap();
         serving.await.unwrap().unwrap();
     }
