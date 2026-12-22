@@ -263,7 +263,7 @@ pub(super) fn write(env: &Env, args: WriteArgs, client: Option<String>) -> Resul
     // An absolute path names its base as clearly as `base` does.
     let target = match agreeing_base(&discovery.bases, &args.path, wanted)? {
         Some(base) => base,
-        None => changed_base(&discovery, args.base.as_deref())?,
+        None => target_base(&discovery, args.base.as_deref(), true)?,
     };
     let by =
         args.by.or(client).ok_or_else(|| anyhow!("pass by: an OKF actor such as <agent>/<version> or human:<id>"))?;
@@ -300,7 +300,7 @@ pub(super) fn lint(env: &Env, args: &LintArgs) -> Result<String> {
     let dir = env.dir(args.dir.as_deref())?;
     let discovery = env.above(&dir)?;
     let fix = args.fix.unwrap_or(false);
-    let target = changed_base(&discovery, args.base.as_deref())?;
+    let target = target_base(&discovery, args.base.as_deref(), fix)?;
     let report = crate::lint::lint(target, fix, now()?)?;
     let mut reply = format!("base: {}\n", text::path(target.root()));
     for path in &report.fixed {
@@ -357,12 +357,12 @@ fn agreeing_base<'a>(bases: &'a [Base], path: &str, wanted: Option<&Base>) -> Re
 
 /// The base that a change goes to, or that `lint` checks: the one `wanted` names, else the nearest, and then only if no nearer
 /// config was skipped.
-fn changed_base<'a>(discovery: &'a Discovery, wanted: Option<&str>) -> Result<&'a Base> {
+fn target_base<'a>(discovery: &'a Discovery, wanted: Option<&str>, writes: bool) -> Result<&'a Base> {
     if let Some(wanted) = wanted {
         return one_of(&discovery.bases, wanted);
     }
     let nearest = discovery.bases.first().context("no knowledge base")?;
-    discovery.refuse_if_shadowed(nearest)?;
+    discovery.refuse_if_shadowed(nearest, writes)?;
     Ok(nearest)
 }
 
@@ -583,7 +583,9 @@ mod tests {
         }
         assert!(!top.join("knowledge").exists(), "nothing was written");
         let error = lint(&env, &fix(None, false)).unwrap_err().to_string();
-        assert!(error.contains("version 9"), "{error}");
+        assert!(error.starts_with("nothing was checked: ") && error.contains("version 9"), "{error}");
+        let error = lint(&env, &fix(None, true)).unwrap_err().to_string();
+        assert!(error.starts_with("nothing was changed: "), "{error}");
         assert!(lint(&env, &fix(Some(top.to_str().unwrap().into()), false)).is_ok(), "the base was named");
         let args = SearchArgs { query: "x".into(), dir: None, scope: None, limit: None };
         assert!(search(&env, &args).unwrap().contains("skipped config in"));

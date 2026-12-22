@@ -22,12 +22,13 @@ pub struct Discovery {
 
 impl Discovery {
     /// Fails when a config nearer than `base` was skipped: a change meant for that folder must not land in
-    /// a base further up unless the caller names it.
-    pub fn refuse_if_shadowed(&self, base: &Base) -> Result<()> {
+    /// a base further up unless the caller names it. `writes` says which of the two the caller was about to do.
+    pub fn refuse_if_shadowed(&self, base: &Base, writes: bool) -> Result<()> {
         let nearer = self.skipped.iter().find(|(folder, _)| folder != base.root() && folder.starts_with(base.root()));
         if let Some((folder, reason)) = nearer {
             bail!(
-                "nothing was changed: the config in {} is nearer than the base {} and was skipped: {}. Fix that config, or name the base {} yourself (tools: `base`; CLI: its folder as <dir>)",
+                "nothing was {}: the config in {} is nearer than the base {} and was skipped: {}. Fix that config, or name the base {} yourself (tools: `base`; CLI: its folder as <dir>)",
+                if writes { "changed" } else { "checked" },
                 text::path(folder),
                 text::path(base.root()),
                 text::line(reason),
