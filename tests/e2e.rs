@@ -737,7 +737,7 @@ async fn lint_through_the_tool_reports_and_repairs_a_stale_index() {
     std::fs::write(project.join("knowledge/a.md"), "---\ntype: Note\ntitle: By hand\n---\n").unwrap();
     let server = machine.serve(&project).await;
     let report = server.ok("lint", json!({})).await;
-    assert!(report.contains("index.md") && report.contains("1 errors"), "{report}");
+    assert!(report.contains("index.md") && report.contains("1 error,"), "{report}");
     let report = server.ok("lint", json!({"fix": true})).await;
     assert!(report.contains("fixed: ") && report.contains("0 errors"), "{report}");
     assert!(read(&project.join("knowledge/index.md")).contains("By hand"));
