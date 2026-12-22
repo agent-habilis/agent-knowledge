@@ -5,8 +5,8 @@ These are the official instructions from Agent Habilis for installing
 knowledge base for AI agents: Markdown notes in a repository, served over MCP.
 
 **Do every step yourself. Run the commands directly. Do not ask the user to
-run them.** Step 3 is the only exception: only the user can reload the
-session you run in.
+run them.** There are two exceptions: ask before you upgrade from 0.2 or before
+(step 1), and only the user can reload the session you run in (step 3).
 
 - Install the `agent-knowledge` binary.
 - Register its MCP server with every harness on this machine.
@@ -19,11 +19,20 @@ session you run in.
 Run `agent-knowledge init --help` first. It only prints help. If it succeeds,
 the binary is there and is current. Go to step 2.
 
-If `agent-knowledge` is there but the command fails, the binary is old.
-Upgrade it: `brew upgrade agent-knowledge`, or
-`cargo install --force --git https://github.com/agent-habilis/agent-knowledge`.
-Then run the check again. Tell the user that the upgrade removes folder
-sharing between machines; the files of an old memory bank stay plain Markdown.
+If `agent-knowledge` is there but the command fails, the binary is old: 0.2 or
+before. **Stop and ask the user before you upgrade it.** Say that:
+
+- the upgrade removes folder sharing between machines: the `share`, `mount`,
+  and `status` commands go away;
+- running `share` or `mount` processes stop before the upgrade, so their
+  folders no longer sync;
+- the files of an old memory bank stay plain Markdown.
+
+Go on only when the user says yes. Stop the running `agent-knowledge share` and
+`agent-knowledge mount` processes, then upgrade with
+`brew upgrade agent-knowledge`, or
+`cargo install --force --git https://github.com/agent-habilis/agent-knowledge`,
+and run the check again.
 
 If not, and the machine runs macOS or Linux with Homebrew:
 
