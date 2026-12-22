@@ -113,9 +113,12 @@ impl ServerHandler for Server {
     }
 }
 
+/// The tools, in the order of the plan.
+const TOOLS: [&str; 5] = ["init", "search", "read", "write", "lint"];
+
 /// The name of every tool, for the harnesses that grant each one by name.
 pub fn tool_names() -> Vec<String> {
-    Server::tool_router().list_all().into_iter().map(|tool| tool.name.into_owned()).collect()
+    TOOLS.map(str::to_owned).to_vec()
 }
 
 /// Serve MCP on stdin and stdout until the client goes.
@@ -132,10 +135,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_tools_are_the_five_of_the_plan() {
+    fn the_named_tools_are_the_ones_the_server_has() {
         let mut names = tool_names();
         names.sort();
-        assert_eq!(names, ["init", "lint", "read", "search", "write"]);
+        let served: Vec<String> =
+            Server::tool_router().list_all().into_iter().map(|tool| tool.name.into_owned()).collect();
+        assert_eq!(names, served);
     }
 
     #[tokio::test]
