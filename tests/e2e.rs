@@ -663,10 +663,11 @@ async fn a_broken_nearest_config_stops_a_write_from_landing_above() {
 
     let found = server.ok("search", json!({"query": "anything"})).await;
     assert!(found.contains(&reported), "{found}");
-    for (tool, args) in [("read", json!({})), ("lint", json!({}))] {
-        let reply = server.ok(tool, args).await;
-        assert!(reply.contains(&reported), "{tool}: {reply}");
-    }
+    let reply = server.ok("read", json!({})).await;
+    assert!(reply.contains(&reported), "{reply}");
+    // A lint of another base would pass for a check of this one.
+    let error = server.err("lint", json!({})).await;
+    assert!(error.contains(text(&child.join(CONFIG))), "{error}");
     // Naming the base says that the parent is meant.
     let args = with(concept(&child, "meant.md", "Meant", "Here."), json!({"base": parent}));
     server.ok("write", args).await;
