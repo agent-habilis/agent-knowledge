@@ -802,12 +802,16 @@ async fn a_path_from_search_is_updated_in_the_base_that_holds_it() {
 async fn ordinary_big_notes_are_written_found_and_linted() {
     let log: String = (0..1200).map(|line| format!("[2026-12-22T10:{:02}:00Z] request served\n", line % 60)).collect();
     let checklist: String = (0..1100).map(|item| format!("- [ ] step {item}\n")).collect();
-    let changelog: String = (0..1001).map(|number| format!("- [change {number}](changes/{number}.md)\n")).collect();
+    let issue = "https://example.invalid/issues";
+    let changelog: String = (0..1001).map(|number| format!("- [#{number}]({issue}/{number}) fix a case\n")).collect();
+    // Not a link, but it looks like the definition of one.
+    let unlinked = format!("{log}[12:00:01]: failed, see issue #42\n");
     let records: Vec<String> = (0..1300).map(|id| format!(r#"{{"id":{id:05},"tags":["a"]}}"#)).collect();
     let json_line = format!("[{}]", records.join(","));
     let anchor = "\nSee [the cause](cause.md#cause).\n";
     let notes = [
         ("server-log", format!("{log}{anchor}")),
+        ("unlinked-log", unlinked),
         ("checklist", format!("{checklist}{anchor}")),
         ("changelog", changelog),
         ("json", format!("```json\n{json_line}\n```\n")),
