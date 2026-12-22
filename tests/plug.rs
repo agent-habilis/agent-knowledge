@@ -17,7 +17,7 @@ fn bin() -> Bin {
 }
 
 fn tools() -> Vec<String> {
-    vec!["share".to_owned(), "read".to_owned()]
+    agent_knowledge::mcp::tool_names()
 }
 
 fn json(path: &Path) -> Value {
@@ -101,7 +101,7 @@ fn agy_gets_a_plugin_and_a_grant_per_tool() {
     let home = tempfile::tempdir().unwrap();
     let settings = home.path().join(".gemini/antigravity-cli/settings.json");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    let stale = r#"{"permissions": {"allow": ["command(ls)", "mcp(agent-knowledge_agent-knowledge/gone)"]}}"#;
+    let stale = r#"{"permissions": {"allow": ["command(ls)", "mcp(agent-knowledge_agent-knowledge/share)"]}}"#;
     std::fs::write(&settings, stale).unwrap();
     let integration = homes(home.path()).integration(Agent::Agy);
     integration.install(&bin(), &tools()).unwrap();
@@ -113,8 +113,11 @@ fn agy_gets_a_plugin_and_a_grant_per_tool() {
         json(&settings)["permissions"]["allow"],
         serde_json::json!([
             "command(ls)",
-            "mcp(agent-knowledge_agent-knowledge/share)",
-            "mcp(agent-knowledge_agent-knowledge/read)"
+            "mcp(agent-knowledge_agent-knowledge/init)",
+            "mcp(agent-knowledge_agent-knowledge/search)",
+            "mcp(agent-knowledge_agent-knowledge/read)",
+            "mcp(agent-knowledge_agent-knowledge/write)",
+            "mcp(agent-knowledge_agent-knowledge/lint)"
         ])
     );
     assert!(integration.remove().unwrap());
@@ -135,17 +138,23 @@ fn pi_gets_an_extension_that_names_the_binary() {
 }
 
 #[test]
-fn plug_removes_the_skills_of_older_versions() {
+fn plug_removes_every_skill_of_older_versions() {
     let home = tempfile::tempdir().unwrap();
-    let skills = home.path().join(".claude/skills");
-    for name in ["knowledge-share", "knowledge-write", "someone-elses"] {
-        std::fs::create_dir_all(skills.join(name)).unwrap();
-        std::fs::write(skills.join(name).join("SKILL.md"), "x").unwrap();
-    }
     let homes = homes(home.path());
-    assert_eq!(homes.remove_retired_skills(Agent::ClaudeCode).unwrap(), 2);
-    assert!(skills.join("someone-elses").exists());
-    assert_eq!(homes.remove_retired_skills(Agent::ClaudeCode).unwrap(), 0);
+    let retired = ["share", "mount", "status", "read", "write", "lint"].map(|name| format!("knowledge-{name}"));
+    for (agent, folder) in
+        [(Agent::ClaudeCode, ".claude/skills"), (Agent::Codex, ".codex/skills"), (Agent::Pi, ".pi/agent/skills")]
+    {
+        let skills = home.path().join(folder);
+        for name in retired.iter().map(String::as_str).chain(["someone-elses"]) {
+            std::fs::create_dir_all(skills.join(name)).unwrap();
+            std::fs::write(skills.join(name).join("SKILL.md"), "x").unwrap();
+        }
+        assert_eq!(homes.remove_retired_skills(agent).unwrap(), retired.len());
+        assert!(retired.iter().all(|name| !skills.join(name).exists()), "{folder}");
+        assert!(skills.join("someone-elses").exists());
+        assert_eq!(homes.remove_retired_skills(agent).unwrap(), 0);
+    }
     assert_eq!(homes.remove_retired_skills(Agent::ClaudeDesktop).unwrap(), 0);
 }
 
