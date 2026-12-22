@@ -246,7 +246,7 @@ pub(super) fn read(env: &Env, args: &ReadArgs) -> Result<String> {
         "base: {}\npath: {}\nflags: {}\nrevision: {}\n",
         text::path(&read.base),
         text::path(&read.path),
-        text::short(&read.flags.to_string(), MAX_TEXT),
+        text::short(&read.flags_line(), MAX_TEXT),
         read.revision
     );
     Ok(format!("{}\n{CONTENT_FOLLOWS}\n{}", with_skipped(header, &discovery.skipped), read.text))

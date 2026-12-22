@@ -70,6 +70,18 @@ pub struct Read {
     pub flags: Flags,
     /// [`revision`] of `text`.
     pub revision: String,
+    /// Why [`Base::load`] skips the file; then `flags` say nothing about it.
+    pub skipped: Option<String>,
+}
+
+impl Read {
+    /// The flags, or that they are unknown and why: a skipped file must not pass for a current note.
+    pub fn flags_line(&self) -> String {
+        match &self.skipped {
+            Some(reason) => format!("unknown, this file is skipped by search: {reason}"),
+            None => self.flags.to_string(),
+        }
+    }
 }
 
 /// The input of [`write()`].
@@ -351,9 +363,15 @@ pub fn read(bases: &[Base], path: Option<&str>, base: Option<&Path>, now: DateTi
         Some(path) => find(candidates, path)?,
     };
     let text = read_text(&file)?;
-    let document = checks::unsafe_to_parse(&text).is_none().then(|| Document::parse(&text).ok()).flatten();
+    let mut loaded = Loaded::default();
+    if file.extension().is_some_and(|extension| extension == "md") {
+        base.load_file(file.clone(), &mut loaded);
+    }
+    let skipped = loaded.skipped.pop().map(|(_, reason)| reason);
+    let safe = skipped.is_none() && checks::unsafe_to_parse(&text).is_none();
+    let document = safe.then(|| Document::parse(&text).ok()).flatten();
     let flags = document.map_or_else(Flags::default, |doc| Flags::of(&doc.frontmatter, now));
-    Ok(Read { base: base.root.clone(), path: file, revision: revision(&text), text, flags })
+    Ok(Read { base: base.root.clone(), path: file, revision: revision(&text), text, flags, skipped })
 }
 
 /// The first base with a file at `path`: as a file system path first, then as a bundle path.
@@ -1157,5 +1175,23 @@ mod tests {
         drop(base.lock().unwrap());
         assert!(!left.exists(), "{}", left.display());
         assert!(others.iter().all(|other| base.content().join(other).exists()));
+    }
+
+    #[test]
+    fn read_says_why_a_file_is_skipped() {
+        let (_dir, base) = base();
+        let put = |name: &str, text: &str| write_atomic(&base.content().join(name), text).unwrap();
+        put("good.md", "---\ntype: Note\n---\n");
+        put("broken.md", "---\ntype: [\n---\n");
+        put("huge.md", &format!("---\ntype: Note\n---\n{}", "x".repeat(checks::MAX_FILE_BYTES)));
+        let line = |name| {
+            let bases = std::slice::from_ref(&base);
+            read(bases, Some(name), None, now("2026-12-22T00:00:00Z")).unwrap().flags_line()
+        };
+        assert_eq!(line("good.md"), "unverified");
+        for (name, reason) in [("broken.md", "does not parse"), ("huge.md", "larger than 512 KiB")] {
+            let line = line(name);
+            assert!(line.starts_with("unknown") && line.contains(reason), "{line}");
+        }
     }
 }
