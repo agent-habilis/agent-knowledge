@@ -19,12 +19,8 @@ const MAX_OPENERS: usize = 500;
 /// 1000 levels on a 2 MiB thread.
 const MAX_NESTING: usize = 200;
 /// The most work of okf-core's link scan, which reads the rest of a line once for each `[` in it: the sum over
-/// all lines of the number of `[` times the length. This much takes well under a second.
-const MAX_SCAN: usize = 20_000_000;
-
-/// The most `[` in a file that has a link to a `#` anchor: the validator reads the headings of the target
-/// once for each such link.
-const MAX_ANCHOR_BRACKETS: usize = 1000;
+/// all lines of the number of `[` times the length. This much takes well under a second in a release build.
+const MAX_SCAN: usize = 200_000_000;
 
 /// Why `text` must not be given to okf-core, or `None` when it is safe.
 pub fn unsafe_to_parse(text: &str) -> Option<&'static str> {
@@ -44,10 +40,6 @@ pub(crate) fn unsafe_content(text: &str) -> Option<&'static str> {
     });
     if scan > MAX_SCAN {
         return Some("too many `[` on long lines");
-    }
-    let anchored = text.lines().any(|line| (line.contains("](") || line.contains("]:")) && line.contains('#'));
-    if anchored && text.bytes().filter(|&byte| byte == b'[').count() > MAX_ANCHOR_BRACKETS {
-        return Some("too many links in a file that links to a `#` anchor");
     }
     None
 }
@@ -201,10 +193,15 @@ mod tests {
         ] {
             assert_eq!(unsafe_to_parse(&deep), Some("frontmatter nests too deep"));
         }
-        assert_eq!(unsafe_to_parse(&"[".repeat(5000)), Some("too many `[` on long lines"));
+        assert_eq!(unsafe_to_parse(&"[".repeat(15_000)), Some("too many `[` on long lines"));
         assert_eq!(unsafe_to_parse(&"x".repeat(MAX_FILE_BYTES + 1)), Some("larger than 512 KiB"));
-        assert!(unsafe_to_parse(&"[a](b.md#c)\n".repeat(1001)).is_some());
         for safe in [
+            format!("{}[x](x.md#y)\n", "[12:00:01] started\n".repeat(1200)),
+            format!("{}[12:00:01]: see issue #42\n", "[12:00:01] started\n".repeat(1200)),
+            format!("{}[x](x.md#y)\n", "- [ ] a step\n".repeat(1100)),
+            "- [a change](a.md)\n".repeat(1001),
+            // Minified JSON of 42 KB in a code block.
+            format!("```\n{}\n```\n", r#"{"id":1,"tags":["a"]},"#.repeat(1900)),
             front(format!("sources:\n{}", "- { id: a, resource: b }\n".repeat(400))),
             "A [link](a.md) and another [one](b.md) in a line.\n".repeat(4000),
             format!("---\ntype: Note\n---\n{}", "- ".repeat(1000)),

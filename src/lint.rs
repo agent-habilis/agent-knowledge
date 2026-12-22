@@ -6,12 +6,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use okf_core::bundle::NonConceptReason;
-use okf_core::{Bundle, DateTime};
+use okf_core::markdown::{LinkRewriteAction, rewrite_markdown_links};
+use okf_core::{Bundle, DateTime, Link, LinkKind};
 use okf_validator::Severity;
 
-use crate::base::{Base, Loaded};
+use crate::base::{Base, Loaded, read_checked};
 use crate::{checks, index};
 
+/// The most links to a `#` heading of another file that are checked in one note. The validator reads every
+/// heading of the target once for each such link, so their number bounds the time.
+const MAX_ANCHOR_LINKS: usize = 100;
 /// The most of one file that is scanned for secrets.
 const MAX_SECRET_SCAN: u64 = 16 << 20;
 /// The start of the validator's own messages that this module replaces: it has stricter rules for both.
@@ -78,8 +82,25 @@ pub fn lint(base: &Base, fix: bool, now: DateTime) -> Result<Report> {
     };
 
     if content.is_dir() && !loaded.skipped.iter().any(|(path, _)| path == content) {
-        // okf-core loads a whole folder, and must not see a skipped file: then it reads a copy without them.
-        let copy = if loaded.skipped.is_empty() { None } else { Some(copy_without(content, &loaded)?) };
+        let crowded: Vec<_> = loaded
+            .concepts
+            .iter()
+            .filter(|concept| anchor_links(&concept.document.body) > MAX_ANCHOR_LINKS)
+            .map(|concept| concept.path.as_path())
+            .collect();
+        for path in &crowded {
+            let message = format!(
+                "more than {MAX_ANCHOR_LINKS} links to a `#` heading of another file: those headings are not checked"
+            );
+            report(Severity::Warning, content, Some(path), message);
+        }
+        // okf-core loads a whole folder. It must not see a skipped file, and must see a crowded one without
+        // its anchors: then it reads a copy.
+        let copy = if loaded.skipped.is_empty() && crowded.is_empty() {
+            None
+        } else {
+            Some(copy_for_validator(content, &loaded, &crowded)?)
+        };
         let folder = copy.as_ref().map_or(content, |copy| copy.path());
         let bundle = Bundle::load(folder).with_context(|| format!("cannot load {}", content.display()))?;
         for diagnostic in okf_validator::validate_bundle_at_instant(&bundle, Some(now)).diagnostics {
@@ -128,9 +149,34 @@ pub fn lint(base: &Base, fix: bool, now: DateTime) -> Result<Report> {
     Ok(Report { findings, files: loaded.files.len(), fixed })
 }
 
-/// A copy of the content folder without the skipped files, for the validator. A file that is not Markdown
-/// only needs to exist, so it is left empty.
-fn copy_without(content: &Path, loaded: &Loaded) -> Result<tempfile::TempDir> {
+/// The number of links in `body` that make the validator read the headings of another file.
+fn anchor_links(body: &str) -> usize {
+    okf_core::links::extract_links(body).iter().filter(|link| is_anchor_link(link)).count()
+}
+
+fn is_anchor_link(link: &Link) -> bool {
+    matches!(link.kind, LinkKind::Absolute | LinkKind::Relative) && link.target.contains('#')
+}
+
+/// `text` with the `#` part taken off each link to another file. It stays a link to the same file.
+fn without_anchors(text: &str) -> String {
+    let rewrite = |link: &Link, _: &str| match link.target.split_once('#') {
+        Some((target, _)) if is_anchor_link(link) => LinkRewriteAction::Rewrite(target.to_owned()),
+        _ => LinkRewriteAction::Keep,
+    };
+    let (rewritten, _) = rewrite_markdown_links(text, rewrite);
+    // A link inside the text of another link is not rewritten. Then the validator gets no body at all.
+    if anchor_links(&rewritten) <= MAX_ANCHOR_LINKS {
+        return rewritten;
+    }
+    let first = text.lines().take(1);
+    let frontmatter: Vec<_> = first.chain(text.lines().skip(1).take_while(|line| *line != "---")).collect();
+    format!("{}\n---\n", frontmatter.join("\n"))
+}
+
+/// A copy of the content folder for the validator, without the skipped files and without the anchors of the
+/// `crowded` ones. A file that is not Markdown only needs to exist, so it is left empty.
+fn copy_for_validator(content: &Path, loaded: &Loaded, crowded: &[&Path]) -> Result<tempfile::TempDir> {
     let copy = tempfile::tempdir().context("cannot make a temporary folder")?;
     let skipped = |path: &Path| loaded.skipped.iter().any(|(skipped, _)| skipped == path);
     let walk = ignore::WalkBuilder::new(content).standard_filters(false).hidden(true).build();
@@ -142,6 +188,9 @@ fn copy_without(content: &Path, loaded: &Loaded) -> Result<tempfile::TempDir> {
             std::fs::create_dir_all(&target)?;
         } else if path.extension().is_none_or(|extension| extension != "md") {
             std::fs::write(&target, "")?;
+        } else if crowded.contains(&path) {
+            let text = read_checked(path).map_err(|reason| anyhow::anyhow!("{}: {reason}", path.display()))?;
+            std::fs::write(&target, without_anchors(&text))?;
         } else if !skipped(path) && loaded.files.binary_search_by(|file| file.as_path().cmp(path)).is_ok() {
             std::fs::copy(path, &target).with_context(|| format!("cannot read {}", path.display()))?;
         }
@@ -237,6 +286,23 @@ mod tests {
         report.findings = vec![finding(Severity::Error), finding(Severity::Warning)];
         report.files = 1;
         assert_eq!(report.summary(), "1 error, 1 warning, 0 info in 1 file");
+    }
+
+    #[test]
+    fn a_note_with_very_many_anchor_links_is_still_linted() {
+        let (_dir, base) = base();
+        put(&base, "b.md", &format!("{CONCEPT}\n# H\n\nText.\n"));
+        let many = "[b](b.md#none) and [c][r]\n".repeat(60);
+        put(&base, "a.md", &format!("{CONCEPT}\n{many}[gone](gone.md)\n\n[r]: b.md#none\n"));
+        put(&base, "few.md", &format!("{CONCEPT}\n[b](b.md#none)\n"));
+        let report = run(&base, true);
+        assert!(has(&report, Severity::Warning, "a.md", "more than 100"), "{:?}", report.findings);
+        assert!(has(&report, Severity::Info, "a.md", "gone"), "the rest is checked: {:?}", report.findings);
+        assert!(!has(&report, Severity::Warning, "a.md", "does not match any heading"), "{:?}", report.findings);
+        assert!(has(&report, Severity::Warning, "few.md", "does not match any heading"), "{:?}", report.findings);
+        assert_eq!(report.errors(), 0, "{:?}", report.findings);
+        let text = without_anchors(&format!("---\ntype: N\n---\n{}", "[[a](b.md#c)](d.md)\n".repeat(300)));
+        assert!(anchor_links(&text) <= MAX_ANCHOR_LINKS);
     }
 
     #[test]

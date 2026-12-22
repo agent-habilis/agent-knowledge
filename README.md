@@ -190,6 +190,12 @@ folder and below, except in hidden folders and in what git ignores. `--fix` rewr
 errors, not on warnings. Finding no base is an error, and so is an unusable
 config with `--all`.
 
+A config that another user owns is unusable, so `lint --all` fails when the
+checkout belongs to another user than the one that runs it, as in a CI
+container that runs as root. Run the job as the owner of the checkout, or give
+the checkout to the user of the job first, for example with
+`chown -R "$(id -u)" .`.
+
 Errors include a note that breaks OKF, frontmatter without `type`, and a stale
 index. Warnings include a Markdown file without frontmatter, text that looks
 like a secret, and a file that git ignores.
@@ -211,11 +217,12 @@ like a secret, and a file that git ignores.
   frontmatter block.
 - A file is skipped, not loaded, when it cannot be read, is larger than 512 KiB
   (8 MiB for `index.md`), has frontmatter that does not parse, or would be
-  unsafe or very slow to parse: deeply nested frontmatter, very many `[`, or
-  very many links in a file that links to a `#` heading. `write` applies the
-  same rules to what it saves.
+  unsafe or very slow to parse: deeply nested frontmatter, or very many `[` on
+  long lines. `write` applies the same rules to what it saves.
 - Search does not find a skipped file, and the `index.md` of its folder stays
   as it is. `lint` reports each one as an error, with the reason.
+- In a note with more than 100 links to a `#` heading of another file, `lint`
+  does not check those headings, and says so.
 
 <br>
 
