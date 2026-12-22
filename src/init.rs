@@ -77,7 +77,7 @@ fn create(request: &Request, above: &[Base], user: u32) -> Result<(Outcome, Lock
         let lost = hand_written_indexes(&dir.join(&config.path))?;
         // Another `init` that runs now writes its config before any index: then these are its indexes.
         if !lost.is_empty() && check_config(&dir, user) == Ok(false) {
-            let names: Vec<String> = lost.iter().map(|path| path.display().to_string()).collect();
+            let names: Vec<String> = lost.iter().map(|path| text::path(path)).collect();
             bail!(
                 "nothing was changed: init would overwrite these index files, which it did not generate: {}. \
                  Move them, or choose another content folder with `path` (on the CLI: --path)",
