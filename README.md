@@ -207,6 +207,15 @@ like a secret, and a file that git ignores.
   index list, run `lint --fix`.
 - The secret check knows common patterns only. Review notes before you push,
   as you review code.
+- `write` takes a body of up to 256 KiB, without NUL bytes and without a
+  frontmatter block.
+- A file is skipped, not loaded, when it cannot be read, is larger than 512 KiB
+  (8 MiB for `index.md`), has frontmatter that does not parse, or would be
+  unsafe or very slow to parse: deeply nested frontmatter, very many `[`, or
+  very many links in a file that links to a `#` heading. `write` applies the
+  same rules to what it saves.
+- Search does not find a skipped file, and the `index.md` of its folder stays
+  as it is. `lint` reports each one as an error, with the reason.
 
 <br>
 
