@@ -43,6 +43,7 @@ impl Env {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct InitArgs {
     /// The folder to make a knowledge base, as an absolute path.
     pub dir: String,
@@ -73,6 +74,7 @@ pub(super) enum Scope {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SearchArgs {
     pub query: String,
     /// Absolute path of your worktree. Default: the server's working folder.
@@ -84,6 +86,7 @@ pub(super) struct SearchArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ReadArgs {
     /// An absolute path, or a path in the bundle such as decisions/retry.md. Default: the index.
     pub path: Option<String>,
@@ -94,6 +97,7 @@ pub(super) struct ReadArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SourceArgs {
     /// A URL, a file path, or a description of what was looked at.
     pub resource: String,
@@ -107,6 +111,7 @@ pub(super) struct SourceArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct WriteArgs {
     /// Absolute path of your worktree.
     pub dir: String,
@@ -135,6 +140,7 @@ pub(super) struct WriteArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct LintArgs {
     /// Absolute path of your worktree. Default: the server's working folder.
     pub dir: Option<String>,

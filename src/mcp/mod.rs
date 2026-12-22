@@ -164,6 +164,15 @@ mod tests {
         let failed = client.call_tool(params).await.expect("a tool failure is a result, not a protocol error");
         assert_eq!(failed.is_error, Some(true));
 
+        let misspelled = serde_json::json!({ "dir": dir.path(), "titel": "x" });
+        let params = CallToolRequestParams::new("init").with_arguments(misspelled.as_object().unwrap().clone());
+        let refused = match client.call_tool(params).await {
+            Ok(result) => format!("{result:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(refused.contains("unknown field `titel`"), "{refused}");
+        assert!(!dir.path().join(".agent-knowledge.toml").exists());
+
         let absolute = serde_json::json!({ "dir": dir.path() });
         let params = CallToolRequestParams::new("init").with_arguments(absolute.as_object().unwrap().clone());
         let made = client.call_tool(params).await.unwrap();
