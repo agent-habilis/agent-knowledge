@@ -11,7 +11,7 @@ export default function agentKnowledge(pi: ExtensionAPI) {
     command: BIN,
     args: ['mcp'],
     exposure: 'direct',
-    description: 'A memory bank of OKF concepts that syncs live with other agents: share, mount, read, write.',
+    description: 'A project knowledge base in OKF Markdown, carried by git: init, search, read, write, lint.',
   });
 
   let instructions: Promise<string> | null = null;
