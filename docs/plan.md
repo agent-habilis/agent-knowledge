@@ -83,8 +83,8 @@ One owner per file in Part 1. Worker 1 = crest-moss, Worker 2 = block-union, Wor
 | `src/search.rs` | Worker 3 | |
 | `src/plug/mod.rs`, `src/plug/pi/index.ts`, `src/plug/agy/*.json` | Worker 3 | |
 | `tests/plug.rs` | Worker 3 | |
-| `src/mcp/` | none (stub) | Worker 3, step 2 |
-| `src/main.rs` | none (stub) | Worker 3, step 2 |
-| `tests/e2e.rs` (new) | none | Worker 1, step 3 |
+| `src/mcp/` | none (stub) | Worker 1, step 2 |
+| `src/main.rs` | none (stub) | Worker 1, step 2 |
+| `tests/e2e.rs` (new) | none | Worker 3, step 3 |
 | all other files | leader | |
 | `README.md`, `AGENTS.md`, `docs/agentic-installation.md`, `.github/`, `.changeset/` | none | Worker 2, step 3 |
