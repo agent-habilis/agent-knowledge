@@ -102,6 +102,18 @@ mod tests {
     }
 
     #[test]
+    fn the_triggers_say_to_keep_notes_true_to_the_code() {
+        let paragraphs: Vec<&str> = TRIGGERS.trim().split("\n\n").collect();
+        let example = paragraphs.iter().position(|text| text.starts_with("For example")).unwrap();
+        assert_eq!(
+            paragraphs.get(example + 1),
+            Some(
+                &"Notes must always match the current code. When you change code that a note describes, update the note in the same change. When you find a note that is out of date, fix it."
+            )
+        );
+    }
+
+    #[test]
     fn the_triggers_come_first_and_fit_without_bases() {
         let text = instructions(&[]);
         assert!(text.starts_with(TRIGGERS.trim()), "{text}");
