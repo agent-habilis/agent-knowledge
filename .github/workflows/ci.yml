@@ -61,6 +61,9 @@ jobs:
       # `--no-fail-fast`: one failing binary must not hide the others' results.
       - name: Run tests
         run: cargo test --workspace --no-fail-fast
+      # The knowledge base of this repository: its notes and indexes must be valid.
+      - name: Lint the knowledge base
+        run: cargo run -- lint . --all
 
   # The release workflow runs these scripts to rewrite the LICENSE header.
   scripts:
