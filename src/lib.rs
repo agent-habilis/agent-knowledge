@@ -13,3 +13,4 @@ pub mod lint;
 pub mod mcp;
 pub mod plug;
 pub mod search;
+pub mod text;

@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use crate::base::{create_atomic, write_atomic};
+use crate::text;
 
 /// When to search and write. The one source for the `AGENTS.md` block and the server instructions.
 pub const TRIGGERS: &str = include_str!("triggers.md");
@@ -62,8 +63,8 @@ pub fn update(root: &Path) -> Result<Update> {
 fn refused(link: &Path, target: &Path, why: &str) -> Result<Update> {
     Ok(Update::Refused(format!(
         "{} is a symlink to {}, {why}, so it was not changed. Add these lines by hand to the file that your agents read:\n{}",
-        link.display(),
-        target.display(),
+        text::path(link),
+        text::path(target),
         with_block("")?
     )))
 }
@@ -75,7 +76,7 @@ pub fn claude_md_note(root: &Path) -> Option<String> {
     if root.join(FILE).canonicalize().is_ok_and(|agents| agents == resolved) {
         return None;
     }
-    let path = claude.display();
+    let path = text::path(&claude);
     match std::fs::read_to_string(&claude) {
         Ok(text) if imports_agents(&text) => None,
         Ok(_) => Some(format!(

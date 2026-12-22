@@ -42,7 +42,8 @@ impl Server {
         let outcome = tokio::task::spawn_blocking(move || work(&env)).await;
         match outcome.map_err(anyhow::Error::from).and_then(|result| result) {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
-            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))]),
+            // An error can quote a file, so it is one line too.
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(crate::text::line(&format!("{error:#}")))]),
         }
     }
 }

@@ -9,6 +9,7 @@ use crate::base::{Base, Lock, create_atomic};
 use crate::config::{CONFIG_FILE, Config, DEFAULT_CONTENT};
 use crate::discover::{check_config, current_user};
 use crate::index;
+use crate::text;
 
 /// The input of [`init()`].
 #[derive(Clone, Debug)]
@@ -79,7 +80,7 @@ fn create(request: &Request, above: &[Base], user: u32) -> Result<(Outcome, Lock
             let names: Vec<String> = lost.iter().map(|path| path.display().to_string()).collect();
             bail!(
                 "nothing was changed: init would overwrite these index files, which it did not generate: {}. \
-                 Move them, or choose another content folder with `path`",
+                 Move them, or choose another content folder with `path` (on the CLI: --path)",
                 names.join(", ")
             );
         }
@@ -93,8 +94,8 @@ fn create(request: &Request, above: &[Base], user: u32) -> Result<(Outcome, Lock
     {
         notes.push(format!(
             "{} already names another content folder, so the path {} was not used",
-            config_file.display(),
-            path.display()
+            text::path(&config_file),
+            text::path(path)
         ));
     }
 
@@ -103,7 +104,7 @@ fn create(request: &Request, above: &[Base], user: u32) -> Result<(Outcome, Lock
     if !create_missing(&index, &root_index(&dir, request), &mut changed)?
         && (request.title.is_some() || request.description.is_some())
     {
-        notes.push(format!("{} exists, so the title and description were not changed", index.display()));
+        notes.push(format!("{} exists, so the title and description were not changed", text::path(&index)));
     }
 
     match agents_md::update(&dir)? {
@@ -376,7 +377,9 @@ mod tests {
         let before = snapshot(&top);
         let asked = Request { path: Some("docs".into()), ..request(&top) };
         let error = format!("{:#}", init(&asked, &[]).unwrap_err());
-        for name in ["docs/index.md", "docs/guide/index.md", "docs/guide/empty/index.md", "nothing was changed"] {
+        for name in
+            ["docs/index.md", "docs/guide/index.md", "docs/guide/empty/index.md", "nothing was changed", "--path"]
+        {
             assert!(error.contains(name), "{name}: {error}");
         }
         assert_eq!(snapshot(&top), before);

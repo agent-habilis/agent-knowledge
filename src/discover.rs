@@ -9,6 +9,7 @@ use ignore::WalkBuilder;
 
 use crate::base::Base;
 use crate::config::CONFIG_FILE;
+use crate::text;
 
 /// What a walk found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -20,6 +21,22 @@ pub struct Discovery {
 }
 
 impl Discovery {
+    /// Fails when a config nearer than `base` was skipped: a change meant for that folder must not land in
+    /// a base further up unless the caller names it.
+    pub fn refuse_if_shadowed(&self, base: &Base) -> Result<()> {
+        let nearer = self.skipped.iter().find(|(folder, _)| folder != base.root() && folder.starts_with(base.root()));
+        if let Some((folder, reason)) = nearer {
+            bail!(
+                "nothing was changed: the config in {} is nearer than the base {} and was skipped: {}. Fix that config, or name the base {} yourself (tools: `base`; CLI: its folder as <dir>)",
+                text::path(folder),
+                text::path(base.root()),
+                text::line(reason),
+                text::path(base.root())
+            );
+        }
+        Ok(())
+    }
+
     /// Add the base of `folder`, if it has a config that `uid` owns and that opens.
     fn visit(&mut self, folder: &Path, uid: u32) {
         let reason = match check_config(folder, uid) {
