@@ -6,6 +6,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use okf_core::DateTime;
 use okf_validator::Severity;
 
 use crate::base::Base;
@@ -56,7 +57,8 @@ impl Report {
     }
 }
 
-/// Check one base. With `fix`, take the lock and first rewrite the indexes that differ.
-pub fn lint(base: &Base, fix: bool) -> Result<Report> {
+/// Check one base at the instant `now`; the concepts come from [`Base::bundle`]. With `fix`, it takes
+/// [`Base::lock`] itself, once, and first rewrites the indexes that differ.
+pub fn lint(base: &Base, fix: bool, now: DateTime) -> Result<Report> {
     todo!()
 }

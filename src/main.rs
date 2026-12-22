@@ -109,7 +109,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
     match Cli::parse().command {
         Command::Mcp { instructions: true } => {
-            print!("{}", agent_knowledge::mcp::instructions());
+            // PART0-STUB: pass the bases of the cwd once discovery exists.
+            print!("{}", agent_knowledge::mcp::instructions(&[]));
             Ok(())
         }
         Command::Mcp { instructions: false } => agent_knowledge::mcp::run().await,

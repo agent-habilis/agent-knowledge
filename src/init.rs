@@ -30,8 +30,10 @@ pub struct Outcome {
 }
 
 /// Create the config, the content folder, the root `index.md`, and the `AGENTS.md` block, each only if
-/// missing. `above` are the bases that [`crate::discover::bases_above`] finds for `dir`: a `dir` inside the
-/// content folder of one of them is refused. The indexes come from [`crate::index::update`].
+/// missing. It takes [`Base::lock`] itself, once; the caller must not hold it. The root `index.md` is
+/// created with its frontmatter only, through [`crate::base::create_atomic`]; then
+/// [`crate::index::update`] fills the body and keeps that frontmatter as raw text. `above` are the bases that [`crate::discover::bases_above`] finds for `dir`: a `dir` inside the
+/// content folder of one of them is refused.
 pub fn init(request: &Request, above: &[Base]) -> Result<Outcome> {
     todo!()
 }

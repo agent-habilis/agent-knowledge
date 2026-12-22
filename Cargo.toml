@@ -11,16 +11,19 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 ignore = "0.4"
 okf-core = "=0.3.0"
 # The default features only check the code of an Attested Computation in 4 languages, which a
 # knowledge base of notes does not need.
 okf-validator = { version = "=0.3.0", default-features = false }
+regex = "1"
 rmcp = { version = "3.12", features = ["server", "transport-io", "macros", "schemars"] }
+# The user id, to skip a config that someone else owns.
+rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 toml = "1"

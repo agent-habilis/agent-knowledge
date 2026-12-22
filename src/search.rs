@@ -37,7 +37,7 @@ pub struct Results {
 }
 
 /// Search `bases`, which are ordered nearest first. Each base gets up to [`HITS_PER_BASE`] hits, then the
-/// rest of `limit` fills nearest first.
+/// rest of `limit` fills nearest first. The concepts come from [`Base::bundle`].
 pub fn search(bases: &[Base], query: &str, limit: usize, now: DateTime) -> Result<Results> {
     todo!()
 }

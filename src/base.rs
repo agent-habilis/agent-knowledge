@@ -4,15 +4,24 @@
 
 #![allow(unused_variables)] // PART0-STUB: remove when the bodies land.
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use okf_core::{DateTime, Source};
+use okf_core::{Bundle, DateTime, Source};
+use sha2::{Digest, Sha256};
 
 use crate::config::{CONFIG_FILE, Config};
 use crate::flags::Flags;
+
+/// How long [`Base::lock`] waits for another holder.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+/// The pause between two tries of [`Base::lock`].
+const LOCK_RETRY: Duration = Duration::from_millis(20);
+/// The length of a [`revision()`], in hex characters.
+const REVISION_LEN: usize = 16;
 
 /// A base folder with its content folder, both absolute and with symlinks resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,12 +110,41 @@ impl Base {
         &self.content
     }
 
-    /// Wait for the advisory lock of this base, on the config file itself.
+    /// The concepts of this base, loaded from the content folder; empty when that folder is missing. `search`,
+    /// `index`, and `lint` all read concepts through it. When it is empty because the folder is missing, its
+    /// `root()` means nothing: use [`Base::content`] for paths.
+    pub fn bundle(&self) -> Result<Bundle> {
+        let load = |folder: &Path| Bundle::load(folder).with_context(|| format!("cannot load {}", folder.display()));
+        if std::fs::symlink_metadata(&self.content).is_ok() {
+            return load(&self.content);
+        }
+        let empty = tempfile::tempdir().context("cannot make a temporary folder")?;
+        load(empty.path())
+    }
+
+    /// Take the advisory lock of this base, on the base folder itself: a config replaced by rename cannot give
+    /// two locks. Fails after 10 seconds. `write`, `init`, and `lint --fix` take it themselves, once each. It
+    /// is not re-entrant: a holder that asks again waits and fails.
     pub fn lock(&self) -> Result<Lock> {
-        let path = self.root.join(CONFIG_FILE);
-        let file = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
-        file.lock().with_context(|| format!("cannot lock {}", path.display()))?;
-        Ok(Lock(file))
+        self.lock_within(LOCK_TIMEOUT)
+    }
+
+    fn lock_within(&self, timeout: Duration) -> Result<Lock> {
+        let root = self.root.display();
+        let file = File::open(&self.root).with_context(|| format!("cannot open {root}"))?;
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Lock(file)),
+                Err(TryLockError::WouldBlock) if started.elapsed() < timeout => std::thread::sleep(LOCK_RETRY),
+                Err(TryLockError::WouldBlock) => {
+                    bail!("timed out after {timeout:?} waiting for another writer of {root}")
+                }
+                Err(TryLockError::Error(error)) => {
+                    return Err(error).with_context(|| format!("cannot lock {root}"));
+                }
+            }
+        }
     }
 
     /// The file of `path`, a bundle path or an absolute path. Fails unless it is inside the content folder
@@ -127,15 +165,16 @@ pub fn read(bases: &[Base], path: Option<&str>, base: Option<&Path>, now: DateTi
     todo!()
 }
 
-/// Create or update one concept, under the lock of the base, then update the indexes with
-/// [`crate::index::update`].
+/// Create or update one concept, then update the indexes with [`crate::index::update`]. It takes
+/// [`Base::lock`] itself, once; the caller must not hold it.
 pub fn write(base: &Base, request: &WriteRequest) -> Result<Written> {
     todo!()
 }
 
-/// The revision of a file: a hash of its content.
+/// The revision of a file: the first 16 hex characters of the SHA-256 of its content.
 pub fn revision(text: &str) -> String {
-    blake3::hash(text.as_bytes()).to_hex().to_string()
+    let hash = Sha256::digest(text.as_bytes());
+    hash.iter().take(REVISION_LEN / 2).map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Write `path` through a temp file and a rename, so no reader sees half a file.
@@ -144,14 +183,22 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
     if let Ok(metadata) = std::fs::metadata(path) {
         std::fs::set_permissions(staged.path(), metadata.permissions())?;
     }
+    sync(&staged, path)?;
     staged.persist(path).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(())
 }
 
 /// Like [`write_atomic`], but fails if `path` exists.
 pub fn create_atomic(path: &Path, text: &str) -> Result<()> {
-    staged(path, text)?.persist_noclobber(path).with_context(|| format!("cannot create {}", path.display()))?;
+    let staged = staged(path, text)?;
+    sync(&staged, path)?;
+    staged.persist_noclobber(path).with_context(|| format!("cannot create {}", path.display()))?;
     Ok(())
+}
+
+/// Put the staged text on disk before the rename, so a crash never leaves an empty file at `path`.
+fn sync(staged: &tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    staged.as_file().sync_all().with_context(|| format!("cannot write {}", path.display()))
 }
 
 fn staged(path: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
@@ -189,7 +236,30 @@ mod tests {
         let (dir, base) = base_with("version = 1\npath = \"docs/kb\"\n");
         let base = base.unwrap();
         assert_eq!(base.content(), dir.path().canonicalize().unwrap().join("docs/kb"));
+        assert!(base.bundle().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_lock_has_one_holder() {
+        let (_dir, base) = base_with("version = 1\n");
+        let base = base.unwrap();
+        let held = base.lock().unwrap();
+        let error = base.lock_within(Duration::from_millis(50)).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        drop(held);
         assert!(base.lock().is_ok());
+    }
+
+    #[test]
+    fn the_bundle_holds_the_concepts_of_the_content_folder() {
+        let (dir, base) = base_with("version = 1\n");
+        write_atomic(&dir.path().join("knowledge/a.md"), "---\ntype: Note\n---\n").unwrap();
+        assert_eq!(base.unwrap().bundle().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_revision_is_16_hex_characters() {
+        assert_eq!(revision("abc"), "ba7816bf8f01cfea");
     }
 
     #[test]
