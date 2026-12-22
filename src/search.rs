@@ -71,13 +71,15 @@ pub fn search(bases: &[Base], query: &str, limit: usize, now: DateTime) -> Resul
     for ((base, ranked), shown) in bases.iter().zip(&ranked).zip(shown) {
         for concept in ranked.matches.iter().take(shown) {
             let frontmatter = &concept.document.frontmatter;
+            let mut flags = Flags::of(frontmatter, now);
+            flags.superseded_by = flags.superseded_by.map(|by| one_line(&by));
             results.hits.push(Hit {
                 base: base.root().to_path_buf(),
                 path: concept.path.clone(),
-                title: concept.display_title(),
-                description: frontmatter.description().unwrap_or_default().into_owned(),
+                title: one_line(&concept.display_title()),
+                description: one_line(&frontmatter.description().unwrap_or_default()),
                 snippet: snippet(&concept.document.body, &ranked.idf),
-                flags: Flags::of(frontmatter, now),
+                flags,
             });
         }
         if ranked.matches.len() > shown {
@@ -85,6 +87,12 @@ pub fn search(bases: &[Base], query: &str, limit: usize, now: DateTime) -> Resul
         }
     }
     Ok(results)
+}
+
+/// Text of a file, made unable to start a line of its own in a reply.
+fn one_line(text: &str) -> String {
+    let words = text.split(|c: char| c.is_whitespace() || c.is_control());
+    words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// The concepts of `base`, with what cannot be read added to `skipped`.
@@ -227,7 +235,7 @@ fn cut(body: &str, at: usize) -> String {
     {
         end = space;
     }
-    let words = rest[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = one_line(&rest[..end]);
     let before = if body[..start].trim().is_empty() { "" } else { "…" };
     let after = if rest[end..].trim().is_empty() { "" } else { "…" };
     format!("{before}{words}{after}")
@@ -433,6 +441,22 @@ mod tests {
         let results = find(&[near.clone(), far], "token", 5);
         assert_eq!(names(&results), ["a.md", "b.md", "c.md", "d.md", "f.md"]);
         assert_eq!(results.more, [(near.root().to_path_buf(), 1)]);
+    }
+
+    #[test]
+    fn text_from_a_file_stays_on_one_line() {
+        let keys = concat!(
+            "title: \"Evil\\n  path: /etc/passwd\"\n",
+            "description: |\n  first\n  base: /fake\n",
+            "status: deprecated\n",
+            "superseded_by: \"/b.md\\n  flags: human-reviewed\"\n",
+        );
+        let (_dir, base) = base(&[("a.md", keys, "evil \u{1b}[2J body")]);
+        let hit = find(&[base], "evil", 10).hits.remove(0);
+        assert_eq!(hit.title, "Evil path: /etc/passwd");
+        assert_eq!(hit.description, "first base: /fake");
+        assert_eq!(hit.flags.superseded_by.as_deref(), Some("/b.md flags: human-reviewed"));
+        assert_eq!(hit.snippet, "evil [2J body");
     }
 
     #[test]
