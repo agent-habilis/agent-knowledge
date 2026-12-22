@@ -1,0 +1,454 @@
+//! What each tool does, without the protocol. Only here and in `main` are bases discovered.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use okf_core::{Actor, DateTime, DateTimeField, Source};
+use rmcp::schemars;
+use serde::Deserialize;
+
+use crate::base::{self, Base, WriteRequest};
+use crate::discover::{self, Discovery};
+use crate::init;
+use crate::search::{self, DEFAULT_LIMIT};
+
+/// What the server knows of its surroundings.
+#[derive(Clone, Debug)]
+pub(super) struct Env {
+    pub cwd: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+}
+
+impl Env {
+    /// The bases of the working folder, or none when there is no usable one.
+    pub fn bases_at_cwd(&self) -> Vec<Base> {
+        let found = self.cwd.as_deref().and_then(|cwd| discover::bases_above(cwd, self.home.as_deref()).ok());
+        found.map_or_else(Vec::new, |found| found.bases)
+    }
+
+    /// The `dir` of a call: the one given, which must be absolute, else the working folder.
+    fn dir(&self, dir: Option<&str>) -> Result<PathBuf> {
+        match dir {
+            Some(dir) if Path::new(dir).is_absolute() => Ok(PathBuf::from(dir)),
+            Some(dir) => bail!("dir must be an absolute path, not {dir:?}"),
+            None => self.cwd.clone().context("the server has no working folder: pass dir"),
+        }
+    }
+
+    /// The bases of `dir` and above; fails when there is none.
+    fn above(&self, dir: &Path) -> Result<Discovery> {
+        found(discover::bases_above(dir, self.home.as_deref())?, dir)
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(super) struct InitArgs {
+    /// The folder to make a knowledge base, as an absolute path.
+    pub dir: String,
+    /// The content folder, relative to dir. Default: knowledge.
+    pub path: Option<String>,
+    /// A title for the knowledge base.
+    pub title: Option<String>,
+    /// One line on what it holds.
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(super) struct InitPromptArgs {
+    /// The folder to set up.
+    pub dir: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Scope {
+    /// Every base of dir and above.
+    #[default]
+    Up,
+    /// Only the closest base.
+    Nearest,
+    /// Every base of dir and below.
+    Down,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(super) struct SearchArgs {
+    pub query: String,
+    /// Absolute path of your worktree. Default: the server's working folder.
+    pub dir: Option<String>,
+    /// Which bases to search. Default: up.
+    pub scope: Option<Scope>,
+    /// The most hits. Default: 10.
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(super) struct ReadArgs {
+    /// An absolute path, or a path in the bundle such as decisions/retry.md. Default: the index.
+    pub path: Option<String>,
+    /// Absolute path of your worktree. Default: the server's working folder.
+    pub dir: Option<String>,
+    /// The root folder of one base, to read only there.
+    pub base: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(super) struct SourceArgs {
+    /// A URL, a file path, or a description of what was looked at.
+    pub resource: String,
+    /// A key to cite this source in the body as a footnote.
+    pub id: Option<String>,
+    pub title: Option<String>,
+    /// An OKF actor, such as human:ana.
+    pub author: Option<String>,
+    /// When the source last changed, as YYYY-MM-DD or RFC 3339.
+    pub last_modified: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(super) struct WriteArgs {
+    /// Absolute path of your worktree.
+    pub dir: String,
+    /// The path in the bundle, such as decisions/retry.md.
+    pub path: String,
+    /// The kind of note, such as Decision, Guide, or Note.
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub title: String,
+    /// One line.
+    pub description: String,
+    /// The Markdown body, without frontmatter.
+    pub body: String,
+    /// Who writes, as an OKF actor such as claude-code/2.1 or human:ana. Default: the client's name.
+    pub by: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub sources: Option<Vec<SourceArgs>>,
+    /// draft, stable, or deprecated. A new note is a draft.
+    pub status: Option<String>,
+    /// The note that replaces this one, when status is deprecated.
+    pub superseded_by: Option<String>,
+    /// The root folder of one base. Default: the nearest.
+    pub base: Option<String>,
+    /// The revision from read, to update. Without it, the file must not exist.
+    pub revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(super) struct LintArgs {
+    /// Absolute path of your worktree. Default: the server's working folder.
+    pub dir: Option<String>,
+    /// The root folder of one base. Default: the nearest.
+    pub base: Option<String>,
+    /// Rewrite the indexes that are stale.
+    pub fix: Option<bool>,
+}
+
+/// The OKF actor of an MCP client, `<name>/<version>`, or `None` when it gives too little for one.
+pub(super) fn actor(name: &str, version: &str) -> Option<String> {
+    let part = |text: &str| {
+        let words: Vec<&str> = text
+            .split(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '/' | ':'))
+            .filter(|word| !word.is_empty())
+            .collect();
+        (!words.is_empty()).then(|| words.join("-"))
+    };
+    Some(format!("{}/{}", part(name)?, part(version)?))
+}
+
+pub(super) fn init(env: &Env, args: &InitArgs) -> Result<String> {
+    let dir = env.dir(Some(&args.dir))?;
+    let above = discover::bases_above(&dir, env.home.as_deref())?;
+    let request = init::Request {
+        dir,
+        path: args.path.as_ref().map(PathBuf::from),
+        title: args.title.clone(),
+        description: args.description.clone(),
+    };
+    let outcome = init::init(&request, &above.bases)?;
+    let mut reply = format!("base: {}\ncontent: {}\n", outcome.base.root().display(), outcome.base.content().display());
+    if outcome.changed.is_empty() {
+        reply.push_str("nothing was missing\n");
+    }
+    for path in &outcome.changed {
+        writeln!(reply, "changed: {}", path.display())?;
+    }
+    for note in &outcome.notes {
+        writeln!(reply, "note: {note}")?;
+    }
+    Ok(with_skipped(reply, &above.skipped))
+}
+
+pub(super) fn search(env: &Env, args: &SearchArgs) -> Result<String> {
+    let dir = env.dir(args.dir.as_deref())?;
+    let mut discovery = match args.scope.unwrap_or_default() {
+        Scope::Up | Scope::Nearest => env.above(&dir)?,
+        Scope::Down => found(discover::bases_below(&dir)?, &dir)?,
+    };
+    if matches!(args.scope, Some(Scope::Nearest)) {
+        discovery.bases.truncate(1);
+    }
+    let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
+    let results = search::search(&discovery.bases, &args.query, limit, now()?)?;
+    let mut reply = String::new();
+    for base in &discovery.bases {
+        writeln!(reply, "base: {}", base.root().display())?;
+    }
+    if results.hits.is_empty() {
+        reply.push_str("\nno match\n");
+    }
+    for hit in &results.hits {
+        write!(
+            reply,
+            "\n{}\n  path: {}\n  base: {}\n  flags: {}\n",
+            hit.title,
+            hit.path.display(),
+            hit.base.display(),
+            hit.flags
+        )?;
+        for line in [&hit.description, &hit.snippet] {
+            if !line.is_empty() {
+                writeln!(reply, "  {line}")?;
+            }
+        }
+    }
+    for (base, count) in &results.more {
+        write!(reply, "\n{count} more hits in {}", base.display())?;
+    }
+    Ok(with_skipped(reply, &discovery.skipped))
+}
+
+pub(super) fn read(env: &Env, args: &ReadArgs) -> Result<String> {
+    let dir = env.dir(args.dir.as_deref())?;
+    let discovery = env.above(&dir)?;
+    let wanted = args.base.as_deref().map(|base| one_of(&discovery.bases, base)).transpose()?;
+    let read = base::read(&discovery.bases, args.path.as_deref(), wanted.map(Base::root), now()?)
+        .map_err(|error| with_skipped_error(error, &discovery.skipped))?;
+    let header = format!(
+        "base: {}\npath: {}\nflags: {}\nrevision: {}\n",
+        read.base.display(),
+        read.path.display(),
+        read.flags,
+        read.revision
+    );
+    Ok(format!("{}\n{}", with_skipped(header, &discovery.skipped), read.text))
+}
+
+/// `client` is the actor of the MCP client; an explicit `by` wins over it.
+pub(super) fn write(env: &Env, args: WriteArgs, client: Option<String>) -> Result<String> {
+    let dir = env.dir(Some(&args.dir))?;
+    let discovery = env.above(&dir)?;
+    let target = match &args.base {
+        Some(base) => one_of(&discovery.bases, base)?,
+        None => discovery.bases.first().context("no knowledge base")?,
+    };
+    let by =
+        args.by.or(client).ok_or_else(|| anyhow!("pass by: an OKF actor such as <agent>/<version> or human:<id>"))?;
+    let request = WriteRequest {
+        path: args.path,
+        type_: args.type_,
+        title: args.title,
+        description: args.description,
+        body: args.body,
+        by,
+        tags: args.tags,
+        sources: args.sources.map(|sources| sources.into_iter().map(source).collect()),
+        status: args.status,
+        superseded_by: args.superseded_by,
+        revision: args.revision,
+        now: now()?,
+    };
+    let written = base::write(target, &request)
+        .with_context(|| format!("not written in the base {}", target.root().display()))?;
+    let verb = if written.created { "created" } else { "updated" };
+    let mut reply = format!(
+        "base: {}\n{verb}: {}\nrevision: {}\n",
+        target.root().display(),
+        written.path.display(),
+        written.revision
+    );
+    for warning in &written.warnings {
+        writeln!(reply, "warning: {warning}")?;
+    }
+    Ok(with_skipped(reply, &discovery.skipped))
+}
+
+pub(super) fn lint(env: &Env, args: &LintArgs) -> Result<String> {
+    let dir = env.dir(args.dir.as_deref())?;
+    let discovery = env.above(&dir)?;
+    let target = match &args.base {
+        Some(base) => one_of(&discovery.bases, base)?,
+        None => discovery.bases.first().context("no knowledge base")?,
+    };
+    let report = crate::lint::lint(target, args.fix.unwrap_or(false), now()?)?;
+    let mut reply = format!("base: {}\n", target.root().display());
+    for path in &report.fixed {
+        writeln!(reply, "fixed: {}", path.display())?;
+    }
+    for finding in &report.findings {
+        writeln!(reply, "{finding}")?;
+    }
+    writeln!(reply, "{}", report.summary())?;
+    Ok(with_skipped(reply, &discovery.skipped))
+}
+
+/// `discovery`, or the error that says what to do when it holds no base.
+fn found(discovery: Discovery, dir: &Path) -> Result<Discovery> {
+    if discovery.bases.is_empty() {
+        let error = anyhow!(
+            "no knowledge base found from {}: pass the dir of your worktree, or run init there if the user wants one",
+            dir.display()
+        );
+        return Err(with_skipped_error(error, &discovery.skipped));
+    }
+    Ok(discovery)
+}
+
+/// The base of `bases` whose root folder `wanted` names.
+fn one_of<'a>(bases: &'a [Base], wanted: &str) -> Result<&'a Base> {
+    let resolved = Path::new(wanted).canonicalize().ok();
+    bases.iter().find(|base| Some(base.root()) == resolved.as_deref()).ok_or_else(|| {
+        let roots: Vec<String> = bases.iter().map(|base| base.root().display().to_string()).collect();
+        anyhow!("{wanted} is not one of the bases found from dir: {}", roots.join(", "))
+    })
+}
+
+fn source(args: SourceArgs) -> Source {
+    Source {
+        id: args.id,
+        resource: Some(args.resource),
+        title: args.title,
+        author: args.author.map(Actor::parse),
+        last_modified: args.last_modified.map(DateTimeField::new),
+        ..Source::default()
+    }
+}
+
+fn now() -> Result<DateTime> {
+    DateTime::now_utc().context("the system clock is before 1970")
+}
+
+fn skipped_lines(skipped: &[(PathBuf, String)]) -> String {
+    skipped
+        .iter()
+        .map(|(folder, reason)| {
+            format!("\nskipped config in {}: {}", folder.display(), super::intro::one_line(reason, 300))
+        })
+        .collect()
+}
+
+fn with_skipped(mut reply: String, skipped: &[(PathBuf, String)]) -> String {
+    reply.push_str(&skipped_lines(skipped));
+    reply
+}
+
+fn with_skipped_error(error: anyhow::Error, skipped: &[(PathBuf, String)]) -> anyhow::Error {
+    if skipped.is_empty() {
+        return error;
+    }
+    anyhow!("{error:#}{}", skipped_lines(skipped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CONFIG_FILE;
+
+    fn temp() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        (dir, path)
+    }
+
+    fn env(cwd: &Path) -> Env {
+        Env { cwd: Some(cwd.to_path_buf()), home: None }
+    }
+
+    fn make_base(folder: &Path) -> Base {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join(CONFIG_FILE), "version = 1\n").unwrap();
+        Base::open(folder).unwrap()
+    }
+
+    #[test]
+    fn a_client_becomes_an_actor() {
+        assert_eq!(actor("claude-code", "2.1.0").as_deref(), Some("claude-code/2.1.0"));
+        assert_eq!(actor("Claude Desktop", "1/2").as_deref(), Some("Claude-Desktop/1-2"));
+        assert_eq!(actor("human:x", "1").as_deref(), Some("human-x/1"), "a client is never a human");
+        assert!(Actor::parse("human-x/1").is_conventional() && !Actor::parse("human-x/1").is_human());
+        assert_eq!(actor("", "1"), None);
+        assert_eq!(actor("a", " "), None);
+    }
+
+    #[test]
+    fn a_relative_dir_is_an_error_and_none_is_the_cwd() {
+        let env = env(Path::new("/work"));
+        assert_eq!(env.dir(None).unwrap(), Path::new("/work"));
+        assert_eq!(env.dir(Some("/other")).unwrap(), Path::new("/other"));
+        for bad in ["x", ".", "~/x", ""] {
+            assert!(env.dir(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn no_base_says_what_to_do_and_lists_skipped_configs() {
+        let (_dir, top) = temp();
+        std::fs::write(top.join(CONFIG_FILE), "version = 9\n").unwrap();
+        let args = SearchArgs { query: "x".into(), dir: None, scope: None, limit: None };
+        for scope in [Scope::Up, Scope::Nearest, Scope::Down] {
+            let error = search(&env(&top), &SearchArgs { scope: Some(scope), ..args_copy(&args) }).unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains("run init") && text.contains("skipped config in"), "{text}");
+        }
+        assert!(!top.join("knowledge").exists(), "never init on its own");
+    }
+
+    fn args_copy(args: &SearchArgs) -> SearchArgs {
+        SearchArgs { query: args.query.clone(), dir: args.dir.clone(), scope: args.scope, limit: args.limit }
+    }
+
+    #[test]
+    fn a_base_must_be_one_of_those_found() {
+        let (_dir, top) = temp();
+        let base = make_base(&top.join("a"));
+        make_base(&top.join("b"));
+        let bases = std::slice::from_ref(&base);
+        assert_eq!(one_of(bases, top.join("a").to_str().unwrap()).unwrap(), &base);
+        for bad in [top.join("b"), top.join("missing")] {
+            assert!(one_of(bases, bad.to_str().unwrap()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn write_needs_an_actor() {
+        let (_dir, top) = temp();
+        make_base(&top);
+        let args = WriteArgs {
+            dir: top.to_str().unwrap().into(),
+            path: "a.md".into(),
+            type_: "Note".into(),
+            title: "A".into(),
+            description: "a".into(),
+            body: "text".into(),
+            by: None,
+            tags: None,
+            sources: None,
+            status: None,
+            superseded_by: None,
+            base: None,
+            revision: None,
+        };
+        let error = write(&env(&top), args, None).unwrap_err();
+        assert!(error.to_string().contains("pass by"), "{error:#}");
+    }
+
+    #[test]
+    fn init_names_the_base_and_runs_again() {
+        let (_dir, top) = temp();
+        let args = InitArgs { dir: top.to_str().unwrap().into(), path: None, title: None, description: None };
+        let first = init(&env(&top), &args).unwrap();
+        assert!(first.contains(&format!("base: {}", top.display())) && first.contains("changed: "), "{first}");
+        let again = init(&env(&top), &args).unwrap();
+        assert!(again.contains("nothing was missing"), "{again}");
+    }
+}
