@@ -210,7 +210,8 @@ async fn init_write_search_read_and_lint_work_in_one_flow() {
     let again = server.err("write", concept(&project, "decisions/retry.md", "Other", "Other.")).await;
     assert!(read(&file).contains(body), "a create does not replace a file: {again}");
 
-    server.ok("lint", json!({})).await;
+    let report = server.ok("lint", json!({})).await;
+    assert!(report.contains("0 errors"), "{report}");
     server.stop().await;
     machine.cli_ok(&project, &["lint", "."]);
 }
@@ -286,7 +287,7 @@ async fn without_a_base_the_tools_say_so_and_create_nothing() {
         ("write", concept(&folder, "a.md", "A", "Text.")),
     ] {
         let error = server.err(tool, args).await;
-        assert!(error.contains("init"), "{tool} names the way out: {error}");
+        assert!(error.contains("run init"), "{tool} names the way out: {error}");
     }
     assert!(snapshot(&folder).is_empty(), "nothing was created");
     server.stop().await;
@@ -304,8 +305,8 @@ async fn a_broken_parent_config_is_reported_and_does_not_block() {
     server.ok("write", concept(&child, "a.md", "Alpha", "The cache is warm.")).await;
     let found = server.ok("search", json!({"query": "cache"})).await;
     assert!(found.contains(text(&child.join("knowledge/a.md"))), "{found}");
-    // The child holds the parent's path too, so look for the reason.
-    assert!(found.contains("version"), "the reply reports the broken config: {found}");
+    let reported = format!("skipped config in {}:", parent.display());
+    assert!(found.contains(&reported) && found.contains("version 99"), "{found}");
     server.stop().await;
 }
 
