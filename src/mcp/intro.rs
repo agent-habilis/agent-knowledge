@@ -6,6 +6,7 @@ use okf_core::Document;
 
 use crate::agents_md::TRIGGERS;
 use crate::base::Base;
+use crate::checks::unsafe_content;
 use crate::text;
 
 /// The most the instructions may take, in bytes.
@@ -65,6 +66,10 @@ fn title_and_description(base: &Base) -> (Option<String>, Option<String>) {
         }
         let mut text = String::new();
         std::fs::File::open(index).ok()?.take(MAX_INDEX).read_to_string(&mut text).ok()?;
+        // The parser can overflow the stack on hostile frontmatter, and that would stop the server at start.
+        if unsafe_content(&text).is_some() {
+            return None;
+        }
         Document::parse(&text).ok()
     };
     read().map_or((None, None), |document| {
@@ -122,6 +127,15 @@ mod tests {
         let base = base(&deep, "---\ntitle: Mine\n---\n");
         let text = instructions(std::slice::from_ref(&base));
         assert!(text.contains(&format!("- {}: Mine", base.root().display())), "{text}");
+    }
+
+    #[test]
+    fn a_hostile_root_index_is_not_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = format!("---\ntitle: Mine\nx: {}\n---\n", "[".repeat(20_000));
+        let base = base(dir.path(), &index);
+        let text = instructions(std::slice::from_ref(&base));
+        assert!(text.ends_with(&format!("- {}\n", base.root().display())), "{text}");
     }
 
     #[test]
