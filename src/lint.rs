@@ -49,12 +49,13 @@ impl Report {
     }
 
     pub fn summary(&self) -> String {
+        let counted = |count: usize, noun: &str| format!("{count} {noun}{}", if count == 1 { "" } else { "s" });
         format!(
-            "{} errors, {} warnings, {} info in {} files",
-            self.errors(),
-            self.count(Severity::Warning),
+            "{}, {}, {} info in {}",
+            counted(self.errors(), "error"),
+            counted(self.count(Severity::Warning), "warning"),
             self.count(Severity::Info),
-            self.files
+            counted(self.files, "file")
         )
     }
 
@@ -226,6 +227,16 @@ mod tests {
         assert!(has(&report, Severity::Error, "deep.md", "nests too deep"), "{:?}", report.findings);
         assert!(has(&report, Severity::Error, "locked.md", "cannot read"), "{:?}", report.findings);
         assert_eq!((report.errors(), report.files), (2, 4), "{:?}", report.findings);
+    }
+
+    #[test]
+    fn the_summary_counts_in_singular_and_plural() {
+        let finding = |severity| Finding { severity, path: None, message: String::new() };
+        let mut report = Report::default();
+        assert_eq!(report.summary(), "0 errors, 0 warnings, 0 info in 0 files");
+        report.findings = vec![finding(Severity::Error), finding(Severity::Warning)];
+        report.files = 1;
+        assert_eq!(report.summary(), "1 error, 1 warning, 0 info in 1 file");
     }
 
     #[test]
