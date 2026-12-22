@@ -38,6 +38,9 @@ pub struct Outcome {
 /// [`crate::discover::bases_above`] finds for `dir`: a `dir` inside the content folder of one of them is
 /// refused, and so is a `dir` with a config that discovery would skip, such as one that another user owns.
 /// An `AGENTS.md` that leads out of `dir` is not written: a note says what to add by hand.
+///
+/// A `dir` without a config is also refused, before any change, when its content folder holds an `index.md`
+/// that the indexes would overwrite with other text.
 pub fn init(request: &Request, above: &[Base]) -> Result<Outcome> {
     let (mut outcome, lock) = create(request, above, current_user())?;
     for index in index::update(&outcome.base, &lock)? {
@@ -70,6 +73,16 @@ fn create(request: &Request, above: &[Base], user: u32) -> Result<(Outcome, Lock
     if !has_config {
         let config = Config::new(request.path.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_CONTENT)))?;
         check_inside(&dir, &config.path)?;
+        let lost = hand_written_indexes(&dir.join(&config.path))?;
+        // Another `init` that runs now writes its config before any index: then these are its indexes.
+        if !lost.is_empty() && check_config(&dir, user) == Ok(false) {
+            let names: Vec<String> = lost.iter().map(|path| path.display().to_string()).collect();
+            bail!(
+                "nothing was changed: init would overwrite these index files, which it did not generate: {}. \
+                 Move them, or choose another content folder with `path`",
+                names.join(", ")
+            );
+        }
         create_missing(&config_file, &config.to_toml(), &mut changed)?;
     }
     let base = Base::open(&dir)?;
@@ -117,6 +130,56 @@ fn check_inside(dir: &Path, path: &Path) -> Result<()> {
     }
     if at == dir || !at.starts_with(dir) {
         bail!("the content folder {} is not inside {}", path.display(), dir.display());
+    }
+    Ok(())
+}
+
+/// The `index.md` files at any level of the folder `content` that are not what the indexes of a base would
+/// be. There is no base yet, so the generator runs on a copy of the Markdown files in a temporary one.
+fn hand_written_indexes(content: &Path) -> Result<Vec<PathBuf>> {
+    if !content.is_dir() {
+        return Ok(Vec::new());
+    }
+    let content = content.canonicalize().with_context(|| format!("cannot open {}", content.display()))?;
+    let copy = tempfile::tempdir().context("cannot make a temporary folder")?;
+    let config = Config::new("content")?;
+    std::fs::write(copy.path().join(CONFIG_FILE), config.to_toml()).context("cannot write a temporary config")?;
+    let mut lost = Vec::new();
+    copy_markdown(&content, &content, &copy.path().join(&config.path), &mut lost)?;
+    let base = Base::open(copy.path())?;
+    for stale in index::stale(&base)? {
+        let original = content.join(stale.strip_prefix(base.content()).context("an index is in its bundle")?);
+        if std::fs::symlink_metadata(&original).is_ok() {
+            lost.push(original);
+        }
+    }
+    lost.sort();
+    lost.dedup();
+    Ok(lost)
+}
+
+/// Copy the `.md` files that a bundle would read from `folder`, a part of `content`, into `to`. An
+/// `index.md` that is not a regular file goes to `lost`: an update would replace it.
+fn copy_markdown(content: &Path, folder: &Path, to: &Path, lost: &mut Vec<PathBuf>) -> Result<()> {
+    let cannot = || format!("cannot read {}", folder.display());
+    std::fs::create_dir_all(to).context("cannot make a temporary folder")?;
+    for entry in std::fs::read_dir(folder).with_context(cannot)? {
+        let entry = entry.with_context(cannot)?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let kind = entry.file_type().with_context(cannot)?;
+        if name == "index.md" && !kind.is_file() {
+            lost.push(path);
+        } else if kind.is_dir() {
+            copy_markdown(content, &path, &to.join(name), lost)?;
+        } else if path.extension().is_some_and(|extension| extension == "md")
+            && path.canonicalize().is_ok_and(|target| target.is_file() && target.starts_with(content))
+        {
+            std::fs::copy(&path, to.join(name)).with_context(|| format!("cannot copy {}", path.display()))?;
+        }
     }
     Ok(())
 }
@@ -285,6 +348,61 @@ mod tests {
         assert_eq!(outcome.changed, [top.join(CONFIG_FILE), top.join("knowledge/index.md")]);
         assert_eq!(outcome.notes.len(), 1, "{:?}", outcome.notes);
         assert_eq!(read(&target), "mine\n");
+    }
+
+    /// Every file under `dir` with its content.
+    fn snapshot(dir: &Path) -> Vec<(PathBuf, String)> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(snapshot(&path));
+            } else {
+                files.push((path.clone(), read(&path)));
+            }
+        }
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn hand_written_indexes_are_never_overwritten() {
+        let (_dir, top) = temp();
+        std::fs::create_dir_all(top.join("docs/guide/empty")).unwrap();
+        std::fs::write(top.join("docs/index.md"), "# Welcome\n\nWritten by hand.\n").unwrap();
+        std::fs::write(top.join("docs/guide/index.md"), "# Guide\n").unwrap();
+        std::fs::write(top.join("docs/guide/a.md"), "---\ntype: Note\n---\n").unwrap();
+        std::fs::write(top.join("docs/guide/empty/index.md"), "notes\n").unwrap();
+        let before = snapshot(&top);
+        let asked = Request { path: Some("docs".into()), ..request(&top) };
+        let error = format!("{:#}", init(&asked, &[]).unwrap_err());
+        for name in ["docs/index.md", "docs/guide/index.md", "docs/guide/empty/index.md", "nothing was changed"] {
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        assert_eq!(snapshot(&top), before);
+    }
+
+    #[test]
+    fn a_symlinked_index_is_not_replaced() {
+        let (_dir, top) = temp();
+        std::fs::create_dir_all(top.join("docs")).unwrap();
+        std::fs::write(top.join("README.md"), "mine\n").unwrap();
+        std::os::unix::fs::symlink("../README.md", top.join("docs/index.md")).unwrap();
+        let asked = Request { path: Some("docs".into()), ..request(&top) };
+        assert!(init(&asked, &[]).is_err());
+        assert!(top.join("docs/index.md").is_symlink() && !top.join(CONFIG_FILE).exists());
+    }
+
+    #[test]
+    fn generated_indexes_and_a_base_with_its_config_are_accepted() {
+        let (_dir, top) = temp();
+        std::fs::create_dir_all(top.join("knowledge/sub")).unwrap();
+        std::fs::write(top.join("knowledge/sub/a.md"), "---\ntype: Note\ntitle: A\n---\n").unwrap();
+        init(&request(&top), &[]).unwrap();
+        std::fs::remove_file(top.join(CONFIG_FILE)).unwrap();
+        init(&request(&top), &[]).unwrap();
+        std::fs::write(top.join("knowledge/sub/index.md"), "edited\n").unwrap();
+        assert!(init(&request(&top), &[]).is_ok(), "the config is there");
     }
 
     #[test]
