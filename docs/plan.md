@@ -60,3 +60,29 @@ Every file under tests/ has one owner. Unit tests with each part. e2e: real bina
 
 ## Open
 - Ship in the same repo as a breaking release; close PRs 16, 20, 21, 22, 28, 31, 32 only with the user's approval.
+
+## File owners
+
+One owner per file in Part 1. Worker 1 = crest-moss, Worker 2 = block-union, Worker 3 = arctic-coil.
+`Cargo.toml` and `Cargo.lock` change only through the leader.
+
+| File | Owner (Part 1) | Later |
+| :--- | :--- | :--- |
+| `src/lib.rs` | Worker 1 | |
+| `src/config.rs` | Worker 1 | |
+| `src/discover.rs` | Worker 1 | |
+| `src/init.rs` | Worker 1 | |
+| `src/agents_md.rs` | Worker 1 | |
+| `src/triggers.md` | Worker 1 | |
+| `src/base.rs` | Worker 2 | |
+| `src/checks.rs` | Worker 2 | |
+| `src/flags.rs` | Worker 2 | |
+| `src/index.rs` | Worker 2 | |
+| `src/lint.rs` | Worker 2 | |
+| `src/search.rs` | Worker 3 | |
+| `src/plug/mod.rs`, `src/plug/pi/index.ts`, `src/plug/agy/*.json` | Worker 3 | |
+| `tests/plug.rs` | Worker 3 | |
+| `src/mcp/` | none (stub) | Worker 3, step 2 |
+| `src/main.rs` | none (stub) | Worker 3, step 2 |
+| `tests/e2e.rs` (new) | none | Worker 1, step 3 |
+| `README.md`, `AGENTS.md`, `docs/agentic-installation.md`, `.github/`, `.changeset/` | none | Worker 2, step 3 |
