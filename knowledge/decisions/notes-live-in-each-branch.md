@@ -9,7 +9,7 @@ tags:
 status: draft
 generated:
   by: claude-code/claude-opus-5-6
-  at: "2026-12-22T20:07:17Z"
+  at: "2026-12-22T20:10:23Z"
 ---
 
 # Decision
@@ -18,7 +18,7 @@ generated:
 
 # Why
 
-Notes and code change in tandem, so they do not drift apart, and the notes are reviewed with the code.
+Notes must always match the current code. When both change in tandem, they do not drift apart, and the notes are reviewed with the code.
 
 # What was considered
 
@@ -27,4 +27,4 @@ Notes and code change in tandem, so they do not drift apart, and the notes are r
 
 # Consequence
 
-A note reaches the other branches only after a merge to `main` and an update from it. When two branches add notes to the same folder, its `index.md` can conflict: resolve it with `agent-knowledge lint --fix`.
+A note reaches the other branches only after a merge to `main` and an update from it. When two branches add notes to the same folder, its `index.md` can conflict: resolve it with `agent-knowledge lint --fix`. A conflict in the frontmatter of the root index (its title or description) needs a fix by hand.

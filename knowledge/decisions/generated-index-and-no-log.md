@@ -9,12 +9,14 @@ tags:
 status: draft
 generated:
   by: claude-code/claude-opus-5-6
-  at: "2026-12-22T19:52:16Z"
+  at: "2026-12-22T20:10:23Z"
 ---
 
 # Decision
 
-`src/index.rs` generates each `index.md` as a whole, sorted, on every write. A base has no `log.md`.
+`src/index.rs` generates each `index.md` as a whole, sorted. Every write rewrites the ones that are stale. A base has no `log.md`.
+
+Two kinds of index are left as they are, so that nothing is lost, and `lint` reports them: the index of a folder with a file that could not be read, and a root index whose frontmatter block is never closed.
 
 # Why not the generator of okf-core 0.3.0
 

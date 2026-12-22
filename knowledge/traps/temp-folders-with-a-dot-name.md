@@ -7,12 +7,14 @@ tags:
 status: draft
 generated:
   by: claude-code/claude-opus-5-6
-  at: "2026-12-22T19:52:16Z"
+  at: "2026-12-22T20:10:23Z"
 ---
 
 # Trap
 
-`tempfile::tempdir()` makes a folder named `.tmpXXXX`. `write` refuses a path with a segment that starts with a dot. A test that passed an absolute path outside the base to `write` was green only because of that name. With an ordinary folder name, the same call created a stray note deep inside the base.
+`tempfile::tempdir()` makes a folder named `.tmpXXXX`, and `write` refuses a path with a segment that starts with a dot. So a test that passes an absolute path in such a folder is refused for its name, whatever else is wrong with the path.
+
+This hid a real fault once: with an ordinary folder name, an absolute path outside the base created a stray note deep inside it. That is fixed: `write` now refuses an absolute path that is not in the content folder.
 
 # What to do
 

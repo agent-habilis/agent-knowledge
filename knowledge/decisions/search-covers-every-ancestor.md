@@ -8,12 +8,14 @@ tags:
 status: draft
 generated:
   by: claude-code/claude-opus-5-6
-  at: "2026-12-22T19:52:16Z"
+  at: "2026-12-22T20:10:23Z"
 ---
 
 # Decision
 
-`search` looks in the nearest base and in every base above it, in one call. It never looks down unless the caller asks with `scope: down`.
+By default (`scope: up`), `search` looks in the nearest base and in the bases above it, in one call. `scope: nearest` looks only in the closest base, and only `scope: down` looks below.
+
+The walk up has a limit, set in `src/discover.rs`: the home folder when the start is inside it, else the outermost git repository. Outside both, only the folder itself counts.
 
 # Why
 
