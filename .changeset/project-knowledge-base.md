@@ -9,5 +9,6 @@ agent-knowledge is now a project knowledge base in OKF Markdown that lives in yo
 and `lint` MCP tools, and `agent-knowledge lint --all` checks it in CI.
 
 Folder sharing is gone: the `share`, `mount`, and `status` commands and the `knowledge-*` skills no
-longer exist. The files of an old memory bank stay plain Markdown. Move them into your repository
-and run `agent-knowledge init`.
+longer exist. The files of an old memory bank stay plain Markdown. To keep them, move the folder
+into your repository as `knowledge/`, delete its `index.md` files (`init` generates them again),
+run `agent-knowledge init`, and then `agent-knowledge lint`.

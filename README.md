@@ -2,8 +2,8 @@
 
 A project knowledge base for AI agents. Notes are Markdown files in your
 repository, in the
-[Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format)
-(OKF). Git carries them, and agents search and write them over MCP.
+[Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format)
+(OKF) v0.3. Git carries them, and agents search and write them over MCP.
 
 - **In your repository.** Notes are reviewed, branched, and merged like code.
   There is no server, no account, and no database.
@@ -89,6 +89,10 @@ agent-knowledge init . --title "My project" --description "Decisions and traps o
 If `CLAUDE.md` is a separate file that does not import `@AGENTS.md`, `init`
 says so and does not edit it. Commit the new files.
 
+If `init` would create the config, but the content folder already holds an
+`index.md` that differs from the one it would generate, it stops before it
+changes anything, so no hand-written index is lost.
+
 <br>
 
 ## Tools
@@ -148,6 +152,9 @@ in each package. The search starts at `dir` and goes up, nearest first:
 rest fill nearest first. `write` and `lint` use the nearest one unless `base`
 names another. `search` with `scope: down` looks at `dir` and below instead,
 and skips hidden folders and what git ignores.
+
+Within a base, deprecated notes rank after current ones. The reply names the
+files that `search` cannot read.
 
 A config that another user owns, or that does not parse, is not used. The
 reply names it.
@@ -209,11 +216,17 @@ Versions up to 0.2 shared a folder between machines. That is gone: the
 `share`, `mount`, and `status` commands and the `knowledge-*` skills no longer
 exist, and `plug` removes the skills.
 
-The files of an old memory bank stay plain Markdown. To keep them, move the
-folder into your repository as `knowledge/`, run `agent-knowledge init`, and
-then `agent-knowledge lint --fix`. `init` rewrites the `index.md` files. You
-can delete the hidden `.agent-knowledge/` folder inside the old bank and any
-`.sync-conflict-` copies.
+The files of an old memory bank stay plain Markdown. To keep them:
+
+1. Move the folder into your repository as `knowledge/`.
+2. Delete its `index.md` files. `init` generates them again, and it refuses to
+   start while they differ from the generated ones.
+3. Run `agent-knowledge init`. Pass `--title` and `--description` for the root
+   index.
+4. Run `agent-knowledge lint`, and fix what it reports.
+
+You can also delete the hidden `.agent-knowledge/` folder of the old bank and
+any `.sync-conflict-` copies.
 
 <br>
 
@@ -224,4 +237,4 @@ can delete the hidden `.agent-knowledge/` folder inside the old bank and any
   revenue. Each release becomes MIT 4 years after its release date.
 - [agent-habilis](https://agent-habilis.com)
 - [agent-gossip](https://github.com/agent-habilis/agent-gossip)
-- [Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format)
+- [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format)
