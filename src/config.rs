@@ -60,6 +60,10 @@ impl Config {
 /// A content path is relative, has no `..`, and is not `.`. [`crate::base::Base::open`] checks that it stays
 /// inside the base after symlinks resolve.
 fn check_content_path(path: &Path) -> Result<()> {
+    // The config is UTF-8 text, so it cannot name such a folder.
+    if path.to_str().is_none() {
+        bail!("the path {} is not UTF-8", path.display());
+    }
     let mut names = 0;
     for part in path.components() {
         match part {
@@ -101,5 +105,12 @@ mod tests {
         ] {
             assert!(Config::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn refuses_a_path_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::ffi::OsStr::from_bytes(b"kb\xff");
+        assert!(Config::new(path).is_err());
     }
 }
