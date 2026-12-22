@@ -768,3 +768,107 @@ async fn a_note_with_crlf_line_endings_is_read_and_updated() {
     server.stop().await;
     machine.cli_ok(&project, &["lint", "."]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_from_search_is_updated_in_the_base_that_holds_it() {
+    let machine = Machine::new();
+    let parent = machine.base("top");
+    let child = machine.base("top/child");
+    let nested = machine.folder("top/child/src/deep");
+    let server = machine.serve(&nested).await;
+    let file = parent.join("knowledge/shared.md");
+    server.ok("write", concept(&parent, "shared.md", "Shared", "First.")).await;
+
+    let found = server.ok("search", json!({"query": "shared"})).await;
+    let path = field(&found, "path: ").to_owned();
+    assert_eq!(path, text(&file));
+    let update =
+        |body: &str| with(concept(&nested, &path, "Shared", body), json!({"revision": revision(&read(&file))}));
+    let names = |base: &Path| snapshot(base).into_keys().collect::<Vec<_>>();
+
+    let before = snapshot(&parent);
+    server.err("write", with(update("Refused."), json!({"base": child}))).await;
+    assert_eq!(snapshot(&parent), before, "a base that does not hold the path changes nothing");
+
+    let files = names(&parent);
+    let reply = server.ok("write", update("Second.")).await;
+    assert_eq!(field(&reply, "base: "), text(&parent), "{reply}");
+    assert!(read(&file).contains("Second."));
+    assert_eq!(names(&parent), files, "nothing is created");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_big_notes_are_written_found_and_linted() {
+    let log: String = (0..1200).map(|line| format!("[2026-12-22T10:{:02}:00Z] request served\n", line % 60)).collect();
+    let checklist: String = (0..1100).map(|item| format!("- [ ] step {item}\n")).collect();
+    let changelog: String = (0..1001).map(|number| format!("- [change {number}](changes/{number}.md)\n")).collect();
+    let records: Vec<String> = (0..1300).map(|id| format!(r#"{{"id":{id:05},"tags":["a"]}}"#)).collect();
+    let json_line = format!("[{}]", records.join(","));
+    let anchor = "\nSee [the cause](cause.md#cause).\n";
+    let notes = [
+        ("server-log", format!("{log}{anchor}")),
+        ("checklist", format!("{checklist}{anchor}")),
+        ("changelog", changelog),
+        ("json", format!("```json\n{json_line}\n```\n")),
+    ];
+
+    let machine = Machine::new();
+    let mut failed = Vec::new();
+    for (name, body) in notes {
+        let project = machine.base(name);
+        let server = machine.serve(&project).await;
+        server.ok("write", concept(&project, "cause.md", "Cause", "# Cause\n\nText.")).await;
+        let path = format!("{name}.md");
+        let title = format!("Big {name}");
+        match server.call("write", concept(&project, &path, &title, &body)).await {
+            Err(error) => failed.push(format!("{name}: write: {error}")),
+            Ok(_) => {
+                let found = server.ok("search", json!({"query": name})).await;
+                let file = project.join("knowledge").join(&path);
+                if !found.contains(text(&file)) || found.contains("not searched") {
+                    failed.push(format!("{name}: search: {found}"));
+                }
+                let lint = machine.cli(&project, &["lint", "."]);
+                let flagged =
+                    |line: &str| (line.starts_with("error ") || line.starts_with("warning ")) && line.contains(&path);
+                if !lint.status.success() || both(&lint).lines().any(flagged) {
+                    failed.push(format!("{name}: lint: {}", both(&lint)));
+                }
+            }
+        }
+        server.stop().await;
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_that_starts_with_a_rule_is_not_frontmatter() {
+    let machine = Machine::new();
+    let project = machine.base("project");
+    let server = machine.serve(&project).await;
+    for (name, body) in [("one", "---\n\nBelow a rule."), ("two", "---\n\nBetween two rules.\n\n---\n\nAfter them.")] {
+        let path = format!("{name}.md");
+        server.ok("write", concept(&project, &path, name, body)).await;
+        assert!(read(&project.join("knowledge").join(path)).contains(body.trim_end()));
+    }
+    let before = snapshot(&project);
+    let real = "---\ntype: Injected\ntitle: Other\n---\n\nbody";
+    server.err("write", concept(&project, "real.md", "Real", real)).await;
+    assert_eq!(snapshot(&project), before);
+    server.stop().await;
+    machine.cli_ok(&project, &["lint", "."]);
+}
+
+#[test]
+fn lint_fails_when_the_nearest_config_is_broken() {
+    let machine = Machine::new();
+    machine.base("outer");
+    let child = machine.base("outer/child");
+    std::fs::write(child.join(CONFIG), "version = 99\n").unwrap();
+    for args in [&["lint", "."][..], &["lint", ".", "--fix"]] {
+        let output = machine.cli(&child, args);
+        assert!(!output.status.success(), "{args:?} checked another base: {}", both(&output));
+        assert!(both(&output).contains(text(&child)), "{}", both(&output));
+    }
+}
