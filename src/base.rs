@@ -2,19 +2,20 @@
 //!
 //! Everything below `mcp` and `main` takes a [`Base`]; only those two call [`crate::discover`].
 
-#![allow(unused_variables)] // PART0-STUB: remove when the bodies land.
-
 use std::fs::{File, TryLockError};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use okf_core::{Bundle, DateTime, Source};
+use okf_core::concept_id::is_portable_segment;
+use okf_core::yaml::Mapping;
+use okf_core::{Actor, Bundle, DateTime, Document, Source, Value};
 use sha2::{Digest, Sha256};
 
 use crate::config::{CONFIG_FILE, Config};
 use crate::flags::Flags;
+use crate::{checks, index};
 
 /// How long [`Base::lock`] waits for another holder.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,6 +23,7 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_RETRY: Duration = Duration::from_millis(20);
 /// The length of a [`revision()`], in hex characters.
 const REVISION_LEN: usize = 16;
+const INDEX_FILE: &str = "index.md";
 
 /// A base folder with its content folder, both absolute and with symlinks resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,26 +151,327 @@ impl Base {
 
     /// The file of `path`, a bundle path or an absolute path. Fails unless it is inside the content folder
     /// after symlinks resolve. The file may be missing.
+    ///
+    /// An absolute path that is not inside the content folder is read as a bundle path, as in OKF, only when
+    /// that file exists.
     pub fn resolve(&self, path: &str) -> Result<PathBuf> {
-        todo!()
+        let given = Path::new(path);
+        if !given.is_absolute() {
+            return self.inside(&self.content.join(given));
+        }
+        self.inside(given).or_else(|error| {
+            let rooted = self.inside(&self.content.join(path.trim_start_matches('/')));
+            rooted.ok().filter(|file| file.is_file()).ok_or(error)
+        })
     }
+
+    /// `path`, which is absolute, with its symlinks resolved as far as it exists, if that is inside the content
+    /// folder.
+    fn inside(&self, path: &Path) -> Result<PathBuf> {
+        let resolved = resolve_existing(path)?;
+        if resolved == self.content || !resolved.starts_with(&self.content) {
+            bail!("{} is not inside the content folder {}", path.display(), self.content.display());
+        }
+        Ok(resolved)
+    }
+}
+
+/// Canonicalize the deepest existing ancestor of `path`, then add the missing names. A `..` is refused, and so
+/// is a symlink with no target: a write through it would leave the folder that the caller checks.
+fn resolve_existing(path: &Path) -> Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    let mut missing = false;
+    for part in path.components() {
+        if part == Component::ParentDir {
+            bail!("the path {} must have no `..`", path.display());
+        }
+        resolved.push(part);
+        if missing {
+            continue;
+        }
+        match std::fs::symlink_metadata(&resolved) {
+            Ok(_) => {
+                resolved = resolved.canonicalize().with_context(|| format!("cannot open {}", resolved.display()))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing = true,
+            Err(error) => return Err(error).with_context(|| format!("cannot open {}", resolved.display())),
+        }
+    }
+    Ok(resolved)
 }
 
 /// The base that `wanted` names in `bases`, or the first (nearest) one.
 pub fn select<'a>(bases: &'a [Base], wanted: Option<&Path>) -> Result<&'a Base> {
-    todo!()
+    let Some(wanted) = wanted else {
+        return bases.first().context("no knowledge base: pass the dir of the worktree, or run init");
+    };
+    let canonical = wanted.canonicalize().with_context(|| format!("cannot open {}", wanted.display()))?;
+    bases.iter().find(|base| base.root == canonical).with_context(|| {
+        let known: Vec<_> = bases.iter().map(|base| base.root.display().to_string()).collect();
+        format!("{} is not one of the bases found: [{}]", wanted.display(), known.join(", "))
+    })
 }
 
 /// Read one file. `path` is absolute or a bundle path (the first base that has it wins); without one, the
 /// index of the selected base. `base` narrows to one of `bases`, which are ordered nearest first.
 pub fn read(bases: &[Base], path: Option<&str>, base: Option<&Path>, now: DateTime) -> Result<Read> {
-    todo!()
+    let selected = select(bases, base)?;
+    let candidates = if base.is_some() { std::slice::from_ref(selected) } else { bases };
+    let (base, file) = match path {
+        None => (selected, selected.resolve(INDEX_FILE)?),
+        Some(path) => find(candidates, path)?,
+    };
+    let text = read_text(&file)?;
+    let flags = Document::parse(&text).map_or_else(|_| Flags::default(), |doc| Flags::of(&doc.frontmatter, now));
+    Ok(Read { base: base.root.clone(), path: file, revision: revision(&text), text, flags })
+}
+
+/// The first base with a file at `path`: as a file system path first, then as a bundle path.
+fn find<'a>(bases: &'a [Base], path: &str) -> Result<(&'a Base, PathBuf)> {
+    let given = Path::new(path);
+    let absolute = bases.iter().filter(|_| given.is_absolute()).map(|base| (base, base.inside(given)));
+    let bundle = bases.iter().map(|base| (base, base.inside(&base.content.join(path.trim_start_matches('/')))));
+    let mut refused = None;
+    for (base, resolved) in absolute.chain(bundle) {
+        match resolved {
+            Ok(file) if file.is_file() => return Ok((base, file)),
+            Ok(_) => {}
+            Err(error) => {
+                refused.get_or_insert(error);
+            }
+        }
+    }
+    match refused {
+        Some(error) => Err(error),
+        None => bail!("no file {path} in a knowledge base"),
+    }
+}
+
+fn read_text(file: &Path) -> Result<String> {
+    std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))
 }
 
 /// Create or update one concept, then update the indexes with [`crate::index::update`]. It takes
 /// [`Base::lock`] itself, once; the caller must not hold it.
 pub fn write(base: &Base, request: &WriteRequest) -> Result<Written> {
-    todo!()
+    let relative = concept_path(&request.path)?;
+    check_fields(request)?;
+    check_secrets(request)?;
+    let lock = base.lock()?;
+
+    let logical = base.content.join(relative);
+    let path = base.inside(&logical)?;
+    if path != logical {
+        bail!(
+            "{relative} resolves to {}, through a symlink or a different letter case; write that path",
+            path.display()
+        );
+    }
+    let existing = match std::fs::symlink_metadata(&path) {
+        Ok(_) => Some(read_text(&path)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(|| format!("cannot open {}", path.display())),
+    };
+    let text = match (&request.revision, &existing) {
+        (None, Some(_)) => bail!("{relative} exists: read it, then pass its revision to update it"),
+        (Some(_), None) => bail!("{relative} does not exist: omit the revision to create it"),
+        (Some(wanted), Some(old)) if *wanted != revision(old) => {
+            bail!("{relative} changed since that revision: read it again")
+        }
+        (_, old) => concept_text(request, old.as_deref()).with_context(|| format!("cannot write {relative}"))?,
+    };
+    if request.superseded_by.is_some() {
+        check_replacement(base, &path, request)?;
+    }
+
+    match &existing {
+        None => create_atomic(&path, &text)?,
+        Some(old) if *old != text => write_atomic(&path, &text)?,
+        Some(_) => {}
+    }
+    let mut warnings = Vec::new();
+    if let Err(error) = index::update(base, &lock) {
+        warnings.push(format!("the concept is written, but the indexes are not up to date: {error:#}"));
+    }
+    if checks::git_ignored(&base.root, &path) {
+        warnings.push(format!("git ignores {}: it will not be committed", path.display()));
+    }
+    Ok(Written { revision: revision(&text), created: existing.is_none(), path, warnings })
+}
+
+/// The bundle path of a concept that `write` may make, without a leading `/`.
+fn concept_path(path: &str) -> Result<&str> {
+    let relative = path.strip_prefix('/').unwrap_or(path);
+    let segments: Vec<_> = relative.split('/').collect();
+    if !segments.iter().all(|segment| is_portable_segment(segment) && !segment.starts_with('.')) {
+        bail!("bad path {path}: each part needs ASCII letters, digits, `_`, `-`, or `.`, and no leading `.`");
+    }
+    let name = segments.last().copied().unwrap_or_default();
+    if !name.ends_with(".md") {
+        bail!("bad path {path}: a concept ends in .md");
+    }
+    if name.eq_ignore_ascii_case(INDEX_FILE) || name.eq_ignore_ascii_case("log.md") {
+        bail!("bad path {path}: index.md and log.md are reserved");
+    }
+    Ok(relative)
+}
+
+fn check_fields(request: &WriteRequest) -> Result<()> {
+    for (name, value) in [("type", &request.type_), ("title", &request.title), ("description", &request.description)] {
+        if value.trim().is_empty() {
+            bail!("{name} must not be empty");
+        }
+    }
+    if !Actor::parse(request.by.as_str()).is_conventional() {
+        bail!("by must be an actor, `<producer>/<version>` or `<scheme>:<id>`, not {:?}", request.by);
+    }
+    if let Some(status) = &request.status
+        && !["draft", "stable", "deprecated"].contains(&status.as_str())
+    {
+        bail!("status must be draft, stable, or deprecated, not {status:?}");
+    }
+    Ok(())
+}
+
+/// Refuse a request that holds a secret. The message names the field, pattern, and line, never the value.
+fn check_secrets(request: &WriteRequest) -> Result<()> {
+    let mut fields = vec![
+        ("path", request.path.clone()),
+        ("type", request.type_.clone()),
+        ("title", request.title.clone()),
+        ("description", request.description.clone()),
+        ("body", request.body.clone()),
+        ("by", request.by.clone()),
+        ("superseded_by", request.superseded_by.clone().unwrap_or_default()),
+        ("tags", request.tags.iter().flatten().cloned().collect::<Vec<_>>().join("\n")),
+    ];
+    for source in request.sources.iter().flatten() {
+        fields.push(("sources", source.to_yaml_value().to_yaml_string()));
+    }
+    for (field, value) in fields {
+        if let Some(secret) = checks::find_secrets(&value).first() {
+            bail!(
+                "refused: {field} line {} looks like a secret ({}); remove it and write again",
+                secret.line,
+                secret.pattern
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `superseded_by` must name a concept of this base other than the file itself.
+fn check_replacement(base: &Base, path: &Path, request: &WriteRequest) -> Result<()> {
+    let wanted = request.superseded_by.as_deref().unwrap_or_default();
+    let bundle = base.bundle()?;
+    let folder = path.parent().and_then(|folder| folder.strip_prefix(&base.content).ok()).unwrap_or(Path::new(""));
+    let folder: Vec<String> = folder.iter().map(|part| part.to_string_lossy().into_owned()).collect();
+    let target = bundle.resolve_path_in(&folder, wanted);
+    let target = target.path().and_then(|target| target.canonicalize().ok());
+    let found =
+        target.is_some_and(|target| target != path && bundle.concepts().iter().any(|concept| concept.path == target));
+    if !found {
+        bail!("superseded_by {wanted:?} is not another concept of this base");
+    }
+    Ok(())
+}
+
+/// The text of the concept after `request`, from the text that the file has.
+fn concept_text(request: &WriteRequest, old: Option<&str>) -> Result<String> {
+    let mut document = match old {
+        Some(old) => Document::parse(old).context("the file does not parse; fix it by hand")?,
+        None => Document::default(),
+    };
+    let frontmatter = &mut document.frontmatter;
+    let title_changed = frontmatter.title().as_deref() != Some(&request.title);
+    let description_changed = frontmatter.description().as_deref() != Some(&request.description);
+    let body = request.body.replace("\r\n", "\n");
+    let body_changed = old.is_none() || document.body.trim_matches('\n') != body.trim_matches('\n');
+
+    // A key is set only when its value differs, so the others keep their text.
+    if frontmatter.type_().as_deref() != Some(&request.type_) {
+        frontmatter.set("type", request.type_.as_str().into());
+    }
+    if title_changed {
+        frontmatter.set("title", request.title.as_str().into());
+    }
+    if description_changed {
+        frontmatter.set("description", request.description.as_str().into());
+    }
+    if let Some(tags) = &request.tags
+        && frontmatter.tags() != *tags
+    {
+        frontmatter.set("tags", tags.clone().into_iter().map(Value::from).collect::<Vec<_>>().into());
+    }
+    let status = request.status.as_deref().or(old.is_none().then_some("draft"));
+    if let Some(status) = status
+        && frontmatter.get("status").and_then(Value::as_str) != Some(status)
+    {
+        frontmatter.set("status", status.into());
+    }
+    if let Some(by) = &request.superseded_by {
+        if !frontmatter.status().is_deprecated() {
+            bail!("superseded_by needs status deprecated");
+        }
+        if frontmatter.superseded_by().as_deref() != Some(by) {
+            frontmatter.set("superseded_by", by.as_str().into());
+        }
+    }
+    if old.is_none() || title_changed || description_changed || body_changed {
+        let mut generated = frontmatter.get("generated").and_then(Value::as_mapping).cloned().unwrap_or_default();
+        generated.insert("by", request.by.as_str().into());
+        generated.insert("at", timestamp(request.now).into());
+        frontmatter.set("generated", generated.into());
+    }
+    if let Some(sources) = &request.sources
+        && frontmatter.sources() != *sources
+    {
+        let merged = merge_sources(frontmatter.get("sources"), sources);
+        frontmatter.set("sources", merged);
+    }
+    if body_changed {
+        document.body = body;
+    }
+
+    let text = document.serialize();
+    // `parse` drops a byte order mark.
+    let mark = if old.is_some_and(|old| old.starts_with('\u{feff}')) { "\u{feff}" } else { "" };
+    Ok(format!("{mark}{text}"))
+}
+
+/// The new `sources`, each with the keys of the old entry of the same `id` or `resource` that [`Source`] does
+/// not know (OKF 4.1: a producer keeps them).
+fn merge_sources(old: Option<&Value>, new: &[Source]) -> Value {
+    const KNOWN: [&str; 7] = ["id", "resource", "title", "author", "usage_count", "last_modified", "usage_window"];
+    let old = old.map(Value::as_list).unwrap_or_default();
+    let entries = new.iter().map(|source| {
+        let previous = old.iter().filter_map(|entry| entry.as_mapping()).find(|entry| {
+            let same = |key: &str, value: &Option<String>| {
+                value.is_some() && entry.get(key).and_then(Value::as_str) == value.as_deref()
+            };
+            if source.id.is_some() { same("id", &source.id) } else { same("resource", &source.resource) }
+        });
+        let mut merged: Mapping = source.to_yaml_value().as_mapping().cloned().unwrap_or_default();
+        for (key, value) in previous.into_iter().flat_map(Mapping::iter) {
+            if let Some(key) = key.as_str()
+                && !KNOWN.contains(&key)
+            {
+                merged.insert(key, value.clone());
+            }
+        }
+        Value::Mapping(merged)
+    });
+    entries.collect::<Vec<_>>().into()
+}
+
+/// `now` to the second.
+fn timestamp(now: DateTime) -> String {
+    let mut text = now.to_string();
+    if let Some(dot) = text.find('.') {
+        let digits = text[dot + 1..].bytes().take_while(u8::is_ascii_digit).count();
+        text.replace_range(dot..=dot + digits, "");
+    }
+    text
 }
 
 /// The revision of a file: the first 16 hex characters of the SHA-256 of its content.
@@ -281,5 +584,264 @@ mod tests {
         assert!(create_atomic(&file, "two").is_err());
         write_atomic(&file, "three").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "three");
+    }
+
+    fn base() -> (tempfile::TempDir, Base) {
+        let (dir, base) = base_with("version = 1\n");
+        (dir, base.unwrap())
+    }
+
+    fn now(text: &str) -> DateTime {
+        DateTime::parse(text).unwrap()
+    }
+
+    fn request(path: &str) -> WriteRequest {
+        WriteRequest {
+            path: path.to_owned(),
+            type_: "Note".to_owned(),
+            title: "A title".to_owned(),
+            description: "One line.".to_owned(),
+            body: "Body.".to_owned(),
+            by: "agent/1".to_owned(),
+            tags: None,
+            sources: None,
+            status: None,
+            superseded_by: None,
+            revision: None,
+            now: now("2026-12-22T10:00:00.5Z"),
+        }
+    }
+
+    fn update(path: &str, old: &Written) -> WriteRequest {
+        WriteRequest { revision: Some(old.revision.clone()), now: now("2027-01-01T00:00:00Z"), ..request(path) }
+    }
+
+    fn text(written: &Written) -> String {
+        std::fs::read_to_string(&written.path).unwrap()
+    }
+
+    fn refusal(base: &Base, request: &WriteRequest) -> String {
+        format!("{:#}", write(base, request).unwrap_err())
+    }
+
+    #[test]
+    fn creates_a_draft_and_its_indexes() {
+        let (_dir, base) = base();
+        let written = write(&base, &request("/a/b.md")).unwrap();
+        assert!(written.created && written.warnings.is_empty());
+        assert_eq!(written.path, base.content().join("a/b.md"));
+        assert_eq!(
+            text(&written),
+            "---\ntype: Note\ntitle: A title\ndescription: One line.\nstatus: draft\ngenerated:\n  by: agent/1\n  \
+             at: \"2026-12-22T10:00:00Z\"\n---\n\nBody.\n"
+        );
+        assert!(index::stale(&base).unwrap().is_empty());
+        assert_eq!(written.revision, revision(&text(&written)));
+        assert!(refusal(&base, &request("a/b.md")).contains("exists"));
+    }
+
+    const HAND_WRITTEN: &str = "\u{feff}---\r\n# mine\r\ntype: 'Note'\r\ntitle:   A title\r\n\
+        description: \"One line.\"\r\nx-owner: { team: a }\r\ngenerated: { by: human:me, at: \"2026-01-01T00:00:00Z\", x-run: 7 }\r\n\
+        verified: { by: human:me, at: \"2026-02-01T00:00:00Z\" }\r\n---\r\n\r\nBody.\r\n";
+
+    #[test]
+    fn an_update_leaves_what_it_does_not_change_byte_for_byte() {
+        let (_dir, base) = base();
+        write_atomic(&base.content().join("a.md"), HAND_WRITTEN).unwrap();
+        let old = read(std::slice::from_ref(&base), Some("a.md"), None, now("2026-12-22T00:00:00Z")).unwrap();
+        let same = WriteRequest { revision: Some(old.revision), ..request("a.md") };
+        let written = write(&base, &same).unwrap();
+        assert_eq!(text(&written), HAND_WRITTEN);
+
+        let tagged =
+            write(&base, &WriteRequest { tags: Some(vec!["x".to_owned()]), ..update("a.md", &written) }).unwrap();
+        assert_eq!(
+            text(&tagged),
+            HAND_WRITTEN.replace("\r\n---\r\n\r\n", "\r\ntags:\r\n  - x\r\n---\r\n\r\n"),
+            "a new tag keeps the review current"
+        );
+    }
+
+    #[test]
+    fn generated_changes_with_body_title_or_description_only() {
+        let (_dir, base) = base();
+        write_atomic(&base.content().join("a.md"), HAND_WRITTEN).unwrap();
+        for (index, field) in ["body", "title", "description"].into_iter().enumerate() {
+            write_atomic(&base.content().join("a.md"), HAND_WRITTEN).unwrap();
+            let mut change = request("a.md");
+            change.revision = Some(revision(HAND_WRITTEN));
+            match index {
+                0 => change.body = "New.".to_owned(),
+                1 => change.title = "New".to_owned(),
+                _ => change.description = "New.".to_owned(),
+            }
+            let written = text(&write(&base, &change).unwrap());
+            let document = Document::parse(&written).unwrap();
+            let generated = document.frontmatter.generated().unwrap();
+            assert_eq!(generated.by.unwrap().as_str(), "agent/1", "{field}");
+            assert!(written.contains("x-run"), "{field}: unknown keys stay");
+            assert!(written.contains("x-owner: { team: a }"), "{field}");
+        }
+    }
+
+    #[test]
+    fn new_sources_keep_the_unknown_keys_of_old_ones() {
+        let (_dir, base) = base();
+        let old = "---\ntype: Note\nsources:\n- id: a\n  resource: https://a\n  x-note: keep\n---\n";
+        write_atomic(&base.content().join("a.md"), old).unwrap();
+        let source = Source { id: Some("a".to_owned()), resource: Some("https://b".to_owned()), ..Source::default() };
+        let change = WriteRequest { sources: Some(vec![source]), revision: Some(revision(old)), ..request("a.md") };
+        let written = text(&write(&base, &change).unwrap());
+        assert!(written.contains("https://b") && written.contains("x-note: keep"), "{written}");
+    }
+
+    #[test]
+    fn refuses_stale_revisions_and_missing_files() {
+        let (_dir, base) = base();
+        let written = write(&base, &request("a.md")).unwrap();
+        write_atomic(&written.path, "edited by hand\n").unwrap();
+        assert!(refusal(&base, &update("a.md", &written)).contains("changed since"));
+        assert!(refusal(&base, &update("b.md", &written)).contains("does not exist"));
+        assert_eq!(text(&written), "edited by hand\n");
+    }
+
+    #[test]
+    fn refuses_bad_paths_and_fields() {
+        let (_dir, base) = base();
+        for path in [
+            "",
+            "a",
+            "a.txt",
+            "../a.md",
+            "a/../../b.md",
+            "a//b.md",
+            ".a.md",
+            ".git/a.md",
+            "a b.md",
+            "index.md",
+            "x/Index.md",
+            "log.md",
+            "a/.md",
+        ] {
+            assert!(write(&base, &request(path)).is_err(), "{path:?}");
+        }
+        for bad in [
+            WriteRequest { type_: " ".to_owned(), ..request("a.md") },
+            WriteRequest { by: "somebody".to_owned(), ..request("a.md") },
+            WriteRequest { status: Some("done".to_owned()), ..request("a.md") },
+        ] {
+            assert!(write(&base, &bad).is_err());
+        }
+        assert!(!base.content().join("a.md").exists());
+    }
+
+    #[test]
+    fn a_secret_refusal_never_prints_the_secret() {
+        let (_dir, base) = base();
+        let secret = format!("AKIA{}", "ABCDEFGH12345678");
+        let message = refusal(&base, &WriteRequest { body: format!("one\n{secret}"), ..request("a.md") });
+        assert!(message.contains("body line 2") && message.contains("AWS access key id"), "{message}");
+        assert!(!message.contains(&secret));
+        let message = refusal(&base, &WriteRequest { tags: Some(vec![secret.clone()]), ..request("a.md") });
+        assert!(message.contains("tags") && !message.contains(&secret), "{message}");
+    }
+
+    #[test]
+    fn superseded_by_names_another_concept() {
+        let (_dir, base) = base();
+        let old = write(&base, &request("x/old.md")).unwrap();
+        write(&base, &request("new.md")).unwrap();
+        let deprecate = |by: &str| WriteRequest {
+            status: Some("deprecated".to_owned()),
+            superseded_by: Some(by.to_owned()),
+            ..update("x/old.md", &old)
+        };
+        for bad in ["/none.md", "new.md", "/x/old.md", "/index.md", "../../outside.md", "https://a/b.md"] {
+            assert!(write(&base, &deprecate(bad)).is_err(), "{bad}");
+        }
+        let not_deprecated = WriteRequest { status: None, ..deprecate("/new.md") };
+        assert!(refusal(&base, &not_deprecated).contains("deprecated"));
+        assert!(write(&base, &deprecate("../new.md")).is_ok());
+    }
+
+    #[test]
+    fn nothing_escapes_through_a_symlink() {
+        let (dir, base) = base();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("a.md"), "outside").unwrap();
+        write(&base, &request("in.md")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), base.content().join("out")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("none"), base.content().join("dangling")).unwrap();
+        std::os::unix::fs::symlink(base.content().join("in.md"), base.content().join("alias.md")).unwrap();
+        std::fs::write(dir.path().join("root.md"), "not content").unwrap();
+
+        for path in ["out/a.md", "out/new.md", "dangling/a.md", "alias.md"] {
+            assert!(write(&base, &request(path)).is_err(), "{path}");
+        }
+        let bases = std::slice::from_ref(&base);
+        let at = now("2026-12-22T00:00:00Z");
+        let absolute = outside.path().join("a.md").display().to_string();
+        for path in ["out/a.md", "../root.md", "/etc/hosts", absolute.as_str()] {
+            assert!(read(bases, Some(path), None, at).is_err(), "{path}");
+        }
+        assert!(base.resolve("out/none.md").is_err());
+        assert!(base.resolve("new/../../x.md").is_err());
+        assert_eq!(base.resolve("new/x.md").unwrap(), base.content().join("new/x.md"));
+        assert_eq!(std::fs::read_to_string(outside.path().join("a.md")).unwrap(), "outside");
+    }
+
+    #[test]
+    fn reads_from_the_nearest_base_that_has_the_file() {
+        let (near_dir, near) = base();
+        let (far_dir, far) = base();
+        write(&near, &request("both.md")).unwrap();
+        write(&far, &request("both.md")).unwrap();
+        write(&far, &request("far.md")).unwrap();
+        let bases = [near.clone(), far.clone()];
+        let at = now("2026-12-22T00:00:00Z");
+        let from = |path, wanted: Option<&Path>| read(&bases, path, wanted, at).map(|read| read.base);
+        assert_eq!(from(Some("both.md"), None).unwrap(), near.root());
+        assert_eq!(from(Some("/far.md"), None).unwrap(), far.root());
+        assert_eq!(from(Some("both.md"), Some(far_dir.path())).unwrap(), far.root());
+        let absolute = far.content().join("both.md").display().to_string();
+        assert_eq!(from(Some(&absolute), None).unwrap(), far.root());
+        assert!(from(Some("far.md"), Some(near_dir.path())).is_err());
+        let index = read(&bases, None, None, at).unwrap();
+        assert_eq!(index.path, near.content().join("index.md"));
+        assert!(read(&bases, Some("both.md"), None, at).unwrap().flags.draft);
+        let other = tempfile::tempdir().unwrap();
+        assert!(select(&bases, Some(other.path())).is_err());
+        assert!(select(&[], None).is_err());
+    }
+
+    #[test]
+    fn warns_when_git_ignores_the_concept() {
+        let (dir, base) = base();
+        let git = std::process::Command::new("git").arg("-C").arg(dir.path()).args(["init", "-q"]).status();
+        assert!(git.unwrap().success());
+        std::fs::write(dir.path().join(".gitignore"), "knowledge/private/\n").unwrap();
+        let written = write(&base, &request("private/a.md")).unwrap();
+        assert!(written.warnings[0].contains("git ignores"), "{:?}", written.warnings);
+    }
+
+    #[test]
+    fn concurrent_writers_do_not_lose_work() {
+        let (_dir, base) = base();
+        let race = |requests: Vec<WriteRequest>| {
+            std::thread::scope(|scope| {
+                let writers: Vec<_> = requests.iter().map(|request| scope.spawn(|| write(&base, request))).collect();
+                writers.into_iter().filter_map(|writer| writer.join().unwrap().ok()).collect::<Vec<_>>()
+            })
+        };
+        let created = race(vec![request("same.md"); 8]);
+        assert_eq!(created.len(), 1, "one create wins");
+
+        let updates = (0..8).map(|n| WriteRequest { body: format!("{n}"), ..update("same.md", &created[0]) });
+        let updated = race(updates.collect());
+        assert_eq!(updated.len(), 1, "one update wins");
+        assert_eq!(revision(&text(&updated[0])), updated[0].revision);
+
+        assert_eq!(race((0..8).map(|n| request(&format!("c{n}.md"))).collect()).len(), 8);
+        assert!(index::stale(&base).unwrap().is_empty(), "the index lists every concept");
     }
 }
