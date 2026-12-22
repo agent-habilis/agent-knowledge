@@ -281,7 +281,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs index::update"]
     fn init_fills_the_index_and_keeps_its_frontmatter() {
         let (_dir, top) = temp();
         std::fs::create_dir_all(top.join("knowledge")).unwrap();
@@ -294,7 +293,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs index::update"]
     fn init_again_changes_nothing() {
         let (_dir, top) = temp();
         init(&request(&top), &[]).unwrap();
