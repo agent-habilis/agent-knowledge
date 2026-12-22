@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::agents_md;
+use crate::agents_md::{self, Update};
 use crate::base::{Base, Lock, create_atomic};
 use crate::config::{CONFIG_FILE, Config, DEFAULT_CONTENT};
+use crate::discover::{check_config, current_user};
 use crate::index;
 
 /// The input of [`init()`].
@@ -35,9 +36,10 @@ pub struct Outcome {
 /// created with its frontmatter only, through [`crate::base::create_atomic`]; then
 /// [`crate::index::update`] fills the body and keeps that frontmatter as raw text. `above` are the bases that
 /// [`crate::discover::bases_above`] finds for `dir`: a `dir` inside the content folder of one of them is
-/// refused.
+/// refused, and so is a `dir` with a config that discovery would skip, such as one that another user owns.
+/// An `AGENTS.md` that leads out of `dir` is not written: a note says what to add by hand.
 pub fn init(request: &Request, above: &[Base]) -> Result<Outcome> {
-    let (mut outcome, lock) = create(request, above)?;
+    let (mut outcome, lock) = create(request, above, current_user())?;
     for index in index::update(&outcome.base, &lock)? {
         if !outcome.changed.contains(&index) {
             outcome.changed.push(index);
@@ -47,7 +49,7 @@ pub fn init(request: &Request, above: &[Base]) -> Result<Outcome> {
 }
 
 /// Everything of [`init()`] but the index bodies. Returns the lock of the base, still held.
-fn create(request: &Request, above: &[Base]) -> Result<(Outcome, Lock)> {
+fn create(request: &Request, above: &[Base], user: u32) -> Result<(Outcome, Lock)> {
     let dir = request.dir.canonicalize().with_context(|| format!("cannot open {}", request.dir.display()))?;
     if !dir.is_dir() {
         bail!("{} is not a folder", request.dir.display());
@@ -63,7 +65,9 @@ fn create(request: &Request, above: &[Base]) -> Result<(Outcome, Lock)> {
     let mut changed = Vec::new();
     let mut notes = Vec::new();
     let config_file = dir.join(CONFIG_FILE);
-    if std::fs::symlink_metadata(&config_file).is_err() {
+    let has_config =
+        check_config(&dir, user).map_err(|reason| anyhow::anyhow!("cannot init {}: {reason}", dir.display()))?;
+    if !has_config {
         let config = Config::new(request.path.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_CONTENT)))?;
         check_inside(&dir, &config.path)?;
         create_missing(&config_file, &config.to_toml(), &mut changed)?;
@@ -89,8 +93,10 @@ fn create(request: &Request, above: &[Base]) -> Result<(Outcome, Lock)> {
         notes.push(format!("{} exists, so the title and description were not changed", index.display()));
     }
 
-    if agents_md::update(&dir)? {
-        changed.push(dir.join("AGENTS.md"));
+    match agents_md::update(&dir)? {
+        Update::Written => changed.push(dir.join("AGENTS.md")),
+        Update::Unchanged => {}
+        Update::Refused(note) => notes.push(note),
     }
     notes.extend(agents_md::claude_md_note(&dir));
     Ok((Outcome { base, changed, notes }, lock))
@@ -163,7 +169,7 @@ mod tests {
 
     /// `create` without its lock, which a second call would wait for.
     fn run(request: &Request) -> Result<Outcome> {
-        create(request, &[]).map(|(outcome, _lock)| outcome)
+        create(request, &[], current_user()).map(|(outcome, _lock)| outcome)
     }
 
     fn read(path: &Path) -> String {
@@ -224,11 +230,14 @@ mod tests {
         let outer = run(&request(&top)).unwrap().base;
         for inner in [top.join("knowledge"), top.join("knowledge/sub")] {
             std::fs::create_dir_all(&inner).unwrap();
-            assert!(create(&request(&inner), std::slice::from_ref(&outer)).is_err());
+            assert!(create(&request(&inner), std::slice::from_ref(&outer), current_user()).is_err());
             assert!(!inner.join(CONFIG_FILE).exists());
         }
         std::fs::create_dir_all(top.join("sub")).unwrap();
-        assert!(create(&request(&top.join("sub")), &[outer]).is_ok(), "beside the content folder is fine");
+        assert!(
+            create(&request(&top.join("sub")), &[outer], current_user()).is_ok(),
+            "beside the content folder is fine"
+        );
     }
 
     #[test]
@@ -254,6 +263,28 @@ mod tests {
         std::fs::write(top.join(CONFIG_FILE), "version = 9\n").unwrap();
         assert!(run(&request(&top)).is_err());
         assert!(!top.join("knowledge").exists());
+    }
+
+    #[test]
+    fn refuses_a_config_that_another_user_owns() {
+        let (_dir, top) = temp();
+        std::fs::write(top.join(CONFIG_FILE), "version = 1\n").unwrap();
+        let error = create(&request(&top), &[], current_user() + 1).unwrap_err();
+        assert!(error.to_string().contains("another user owns"), "{error:#}");
+        assert!(!top.join("knowledge").exists() && !top.join("AGENTS.md").exists());
+    }
+
+    #[test]
+    fn an_agents_md_that_leads_outside_gets_a_note() {
+        let (_dir, top) = temp();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("rc");
+        std::fs::write(&target, "mine\n").unwrap();
+        std::os::unix::fs::symlink(&target, top.join("AGENTS.md")).unwrap();
+        let outcome = run(&request(&top)).unwrap();
+        assert_eq!(outcome.changed, [top.join(CONFIG_FILE), top.join("knowledge/index.md")]);
+        assert_eq!(outcome.notes.len(), 1, "{:?}", outcome.notes);
+        assert_eq!(read(&target), "mine\n");
     }
 
     #[test]

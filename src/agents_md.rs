@@ -16,12 +16,30 @@ const BEGIN: &str = "<!-- agent-knowledge:begin -->";
 const END: &str = "<!-- agent-knowledge:end -->";
 const HEADING: &str = "## Project knowledge base";
 
-/// Put the marked block in the `AGENTS.md` of the base folder `root`; text outside the markers stays.
-/// Returns whether the file changed. A symlinked `AGENTS.md` is written at its target.
-pub fn update(root: &Path) -> Result<bool> {
+/// What [`update()`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Update {
+    Written,
+    Unchanged,
+    /// The file was left alone; the note for the user names where it leads and what to add by hand.
+    Refused(String),
+}
+
+/// Put the marked block in the `AGENTS.md` of the base folder `root`; text outside the markers stays. A
+/// symlinked `AGENTS.md` is written at its target only when that is inside `root`: a repository must not
+/// make `init` write elsewhere.
+pub fn update(root: &Path) -> Result<Update> {
     let link = root.join(FILE);
     let target = if link.is_symlink() {
-        link.canonicalize().with_context(|| format!("{} is a symlink to a missing file", link.display()))?
+        let root = root.canonicalize().with_context(|| format!("cannot open {}", root.display()))?;
+        match link.canonicalize() {
+            Ok(target) if target.starts_with(&root) => target,
+            Ok(target) => return refused(&link, &target, "outside the folder of the base"),
+            Err(_) => {
+                let target = std::fs::read_link(&link).with_context(|| format!("cannot read {}", link.display()))?;
+                return refused(&link, &target, "a file that cannot be opened");
+            }
+        }
     } else {
         link.clone()
     };
@@ -29,16 +47,25 @@ pub fn update(root: &Path) -> Result<bool> {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             create_atomic(&target, &with_block("")?)?;
-            return Ok(true);
+            return Ok(Update::Written);
         }
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", link.display())),
     };
     let updated = with_block(&text).with_context(|| format!("cannot edit {}", link.display()))?;
     if updated == text {
-        return Ok(false);
+        return Ok(Update::Unchanged);
     }
     write_atomic(&target, &updated)?;
-    Ok(true)
+    Ok(Update::Written)
+}
+
+fn refused(link: &Path, target: &Path, why: &str) -> Result<Update> {
+    Ok(Update::Refused(format!(
+        "{} is a symlink to {}, {why}, so it was not changed. Add these lines by hand to the file that your agents read:\n{}",
+        link.display(),
+        target.display(),
+        with_block("")?
+    )))
 }
 
 /// A note for the user when `CLAUDE.md` is a separate file that does not import `@AGENTS.md`. Never edits it.
@@ -133,11 +160,11 @@ mod tests {
     #[test]
     fn creates_the_file_and_reruns_without_a_change() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(update(dir.path()).unwrap());
+        assert_eq!(update(dir.path()).unwrap(), Update::Written);
         let text = read(dir.path());
         assert!(text.starts_with(BEGIN) && text.ends_with(&format!("{END}\n")), "{text}");
         assert!(text.contains(TRIGGERS.trim()), "{text}");
-        assert!(!update(dir.path()).unwrap());
+        assert_eq!(update(dir.path()).unwrap(), Update::Unchanged);
         assert_eq!(read(dir.path()), text);
     }
 
@@ -146,7 +173,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let before = format!("# Mine\n\n{BEGIN}\nold text\n{END}\n\nAfter, with no newline");
         std::fs::write(dir.path().join(FILE), &before).unwrap();
-        assert!(update(dir.path()).unwrap());
+        assert_eq!(update(dir.path()).unwrap(), Update::Written);
         let text = read(dir.path());
         assert!(text.starts_with(&format!("# Mine\n\n{BEGIN}\n{HEADING}\n")), "{text}");
         assert!(text.ends_with(&format!("{END}\n\nAfter, with no newline")), "{text}");
@@ -189,23 +216,31 @@ mod tests {
     }
 
     #[test]
-    fn writes_through_a_symlink() {
+    fn writes_through_a_symlink_that_stays_inside() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("CLAUDE.md"), "# Mine\n").unwrap();
         std::os::unix::fs::symlink("CLAUDE.md", dir.path().join(FILE)).unwrap();
-        assert!(update(dir.path()).unwrap());
+        assert_eq!(update(dir.path()).unwrap(), Update::Written);
         assert!(dir.path().join(FILE).is_symlink());
         assert!(std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap().contains(BEGIN));
         assert_eq!(claude_md_note(dir.path()), None);
     }
 
     #[test]
-    fn a_dangling_symlink_is_not_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink("missing.md", dir.path().join(FILE)).unwrap();
-        assert!(update(dir.path()).is_err());
-        assert!(dir.path().join(FILE).is_symlink());
-        assert!(!dir.path().join("missing.md").exists());
+    fn a_symlink_that_leaves_the_base_or_dangles_is_not_written() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("rc"), "mine\n").unwrap();
+        for target in [outside.path().join("rc"), outside.path().join("missing"), "missing.md".into()] {
+            let dir = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join(FILE)).unwrap();
+            let Update::Refused(note) = update(dir.path()).unwrap() else { panic!("{target:?} was written") };
+            assert!(note.contains(target.file_name().unwrap().to_str().unwrap()), "{note}");
+            assert!(note.contains(BEGIN) && note.contains(END), "{note}");
+            assert!(dir.path().join(FILE).is_symlink());
+            assert!(!dir.path().join("missing.md").exists());
+        }
+        assert_eq!(std::fs::read_to_string(outside.path().join("rc")).unwrap(), "mine\n");
+        assert!(!outside.path().join("missing").exists());
     }
 
     #[test]

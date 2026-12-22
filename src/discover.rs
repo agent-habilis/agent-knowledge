@@ -22,18 +22,27 @@ pub struct Discovery {
 impl Discovery {
     /// Add the base of `folder`, if it has a config that `uid` owns and that opens.
     fn visit(&mut self, folder: &Path, uid: u32) {
-        let config = folder.join(CONFIG_FILE);
-        let reason = match std::fs::symlink_metadata(&config) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
-            Err(error) => format!("cannot read {CONFIG_FILE}: {error}"),
-            Ok(metadata) if !metadata.is_file() => format!("{CONFIG_FILE} is not a regular file"),
-            Ok(metadata) if metadata.uid() != uid => format!("another user owns {CONFIG_FILE}"),
-            Ok(_) => match Base::open(folder) {
+        let reason = match check_config(folder, uid) {
+            Ok(false) => return,
+            Err(reason) => reason,
+            Ok(true) => match Base::open(folder) {
                 Ok(base) => return self.bases.push(base),
                 Err(error) => format!("{error:#}"),
             },
         };
         self.skipped.push((folder.to_path_buf(), reason));
+    }
+}
+
+/// Whether `folder` has a config that `uid` may use: `false` when it has none, the reason when it has one
+/// that is not usable. `init` refuses what discovery would skip.
+pub(crate) fn check_config(folder: &Path, uid: u32) -> Result<bool, String> {
+    match std::fs::symlink_metadata(folder.join(CONFIG_FILE)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot read {CONFIG_FILE}: {error}")),
+        Ok(metadata) if !metadata.is_file() => Err(format!("{CONFIG_FILE} is not a regular file")),
+        Ok(metadata) if metadata.uid() != uid => Err(format!("another user owns {CONFIG_FILE}")),
+        Ok(_) => Ok(true),
     }
 }
 
@@ -87,7 +96,7 @@ fn outermost_git_root(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().filter(|ancestor| ancestor.join(".git").exists()).last().map(Path::to_path_buf)
 }
 
-fn current_user() -> u32 {
+pub(crate) fn current_user() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
